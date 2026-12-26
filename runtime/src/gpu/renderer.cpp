@@ -10,6 +10,7 @@
 // are read in the shader directly from guest memory (imported as a storage buffer).
 #include "oncecall.h"
 #include "renderer.h"
+#include "adaptive.h"
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
@@ -4040,6 +4041,56 @@ void UpdateOverlayNow()
         idlePrev = g_cpIdleTotalMs; drawsPrev = r.drawCount; resolvesPrev = r.resolveCount;
     }
     lastFrame = now;
+    // The adaptive governor (ported from MW2's, rules identical): watches each 2 s window and follows it -
+    // stepping the rate down when the device cannot hold it, back up when it can. iOS only for now
+    // (BO3_ADAPTIVE=0 turns it off); shadows stay on, so only the rate moves.
+#ifdef __APPLE__
+    if (!getenv("BO3_ADAPTIVE") || atoi(getenv("BO3_ADAPTIVE")) != 0)
+    {
+        static adaptive::Governor g_gov;
+        static bool govStarted = false;
+        static double govFrames = 0, govGpuMs = 0;
+        static clk::time_point govWin0 = now;
+        if (!govStarted && VkMaxRefreshHz() > 0)
+        {
+            govStarted = true;
+            const float maxHz = VkMaxRefreshHz();
+            std::vector<uint32_t> steps;
+            for (uint32_t s : {120u, 60u, 30u}) if (float(s) <= maxHz + 0.5f) steps.push_back(s);
+            if (steps.empty()) steps = { uint32_t(maxHz) };
+            g_gov.Start(std::move(steps), true, false);   // rate only; shadows stay on
+            govWin0 = now;
+            Log("adaptive: governor started (%.0f Hz display, steps %u..%u)", double(maxHz),
+                (unsigned)steps.front(), (unsigned)steps.back());
+        }
+        if (govStarted)
+        {
+            // frames of a shader preload / loading burst are not the device failing: drop the window
+            if (s_prewarmActive.load()) { govWin0 = now; govFrames = 0; govGpuMs = 0; }
+            else
+            {
+                govFrames += 1;
+                govGpuMs += double(g_gpuFrameEma.load());
+                const double govWin = std::chrono::duration<double>(now - govWin0).count();
+                if (govWin >= 2.0 && govFrames > 0)
+                {
+                    adaptive::Measured m;
+                    m.seconds = govWin;
+                    m.fps = govFrames / govWin;
+                    m.gpuMs = govGpuMs / govFrames;
+                    m.rendererMs = -1;   // unknown here; the rule falls back to the chip's share
+                    if (g_gov.Feed(m))
+                    {
+                        const int t = g_gov.Target();
+                        Log("adaptive: %s -> %d fps", g_gov.Why().c_str(), t);
+                        if (t != GpuFrameLimit()) GpuSetFrameLimit(t);
+                    }
+                    govWin0 = now; govFrames = 0; govGpuMs = 0;
+                }
+            }
+        }
+    }
+#endif
     // the loading bar (always on): shader translations + pipeline builds queued since the burst began, plus the pipelines of the
     // previous runs not queued yet; shown for bursts of a few jobs (not for the odd single pipeline) and a moment after
     {
