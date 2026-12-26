@@ -79,6 +79,7 @@ void VkGuestCopyInvalidate(uint32_t off, uint32_t n);
 
 // Main thread: create the window (must happen before the guest starts).
 void VkCreateWindow(const char* title, int width, int height);
+float VkMaxRefreshHz();       // the display's fastest refresh rate (iOS: ProMotion; 60 elsewhere) - the frame limit / governor follow it
 // Any thread (the GPU thread): create instance/device/swapchain + import guest memory.
 void VkInit();                 // instance, device, swapchain (idempotent)
 int VkExportGuestMemory();     // guest physical memory as an exported dma-buf fd, or -1

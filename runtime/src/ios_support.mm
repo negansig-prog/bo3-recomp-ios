@@ -1048,3 +1048,37 @@ void* IosExternalMetalLayer(int* screens)
     if (screens) *screens = count;
     return result;
 }
+
+// ProMotion: find the CAMetalLayer somewhere in a window's view hierarchy (SDL's own view is not always the root one).
+static CALayer* Bo3FindMetalLayer(UIView* v, int depth)
+{
+    if (!v || depth > 4) return nil;
+    if ([v.layer isKindOfClass:CAMetalLayer.class]) return v.layer;
+    for (UIView* sub in v.subviews) { CALayer* l = Bo3FindMetalLayer(sub, depth + 1); if (l) return l; }
+    return nil;
+}
+
+float IosEnableHighRefreshRate(float wantHz)
+{
+    __block float hz = 0;
+    void (^work)(void) = ^{
+        UIScreen* screen = UIScreen.mainScreen;
+        float maxHz = float(screen.maximumFramesPerSecond);   // (120 on ProMotion iPhones, 60 elsewhere; iOS 15+)
+        if (maxHz < 1) maxHz = 60;
+        CAMetalLayer* layer = nil;
+        for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
+        {
+            if (![sc isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow* w in ((UIWindowScene*)sc).windows)
+                if ((layer = (CAMetalLayer*)Bo3FindMetalLayer(w, 0))) break;
+            if (layer) break;
+        }
+        if (!layer) { Log("ios: no Metal layer found - the refresh rate was left alone"); hz = maxHz; return; }
+        float want = (wantHz > 0 && wantHz < maxHz) ? wantHz : maxHz;
+        layer.preferredFramesPerSecond = int(want);
+        hz = float(layer.preferredFramesPerSecond > 0 ? layer.preferredFramesPerSecond : want);
+        Log("ios: Metal layer at %g Hz (display max %g)", hz, maxHz);
+    };
+    if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);
+    return hz;
+}

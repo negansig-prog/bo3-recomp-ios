@@ -28,4 +28,6 @@ void* IosExternalMetalLayer(int* screens);
 bool IosHasExternalScreen();        // an AirPlay / HDMI screen is connected (cheap; any thread)
 bool IosExternalWindowOk();         // the game's window is still on a connected external screen (the system may drop it when the app is left)
 void IosExternalRelease();          // takes the game's window off the external screen (it was disconnected)
+// ProMotion: run the app window's Metal layer at the display's fastest rate (wantHz > 0 caps it lower). Returns the rate set.
+float IosEnableHighRefreshRate(float wantHz);
 #endif

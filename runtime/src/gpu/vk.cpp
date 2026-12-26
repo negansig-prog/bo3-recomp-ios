@@ -155,6 +155,9 @@ VkBufferView VkGuestTexelView()
     return g_vk.guestTexelView;
 }
 
+static float s_maxRefreshHz = 60;   // (iOS: the display's fastest rate, found when the window is made)
+float VkMaxRefreshHz() { return s_maxRefreshHz; }   // (the frame limit and the adaptive governor follow it; 60 elsewhere)
+
 void VkCreateWindow(const char* title, int width, int height)
 {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
@@ -183,6 +186,11 @@ void VkCreateWindow(const char* title, int width, int height)
     if (!g_vk.window) Fatal("SDL_CreateWindow failed: %s", SDL_GetError());
     SetAppIcon(g_vk.window);
     Log("vk: window %dx%d created", width, height);
+#ifdef BO3_IOS
+    // ProMotion: the layer runs at the display's fastest rate from now on (what is presented stays paced by the frame limit)
+    s_maxRefreshHz = IosEnableHighRefreshRate(0);
+    Log("vk: display refreshes up to %g Hz", s_maxRefreshHz);
+#endif
 }
 
 uint32_t VkFindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags flags)

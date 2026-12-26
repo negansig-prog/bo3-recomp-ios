@@ -4208,7 +4208,14 @@ static void AfterPresent()
     // after 1.5 s under 80% of it. Steps: 100, 92, 84, 76, 70, 64, 58 %. Only in 3D scenes (hundreds of draws), never in menus.
     {
         static const float fixedShare = getenv("BO3_SCENE_SHARE") ? std::clamp(float(atof(getenv("BO3_SCENE_SHARE"))), 0.5f, 1.0f) : 0.0f;
-        static const bool dynShare = !fixedShare && ((getenv("BO3_SCENE_DYNAMIC") && *getenv("BO3_SCENE_DYNAMIC") == '1') || ConfigValue("scene_dynamic") == "1");
+#ifdef __APPLE__
+        // Apple: on by default unless the player set scene_dynamic=0 - the phone's GPU is what limits the run, and this is the
+        // only resolution knob that rebuilds nothing (the internal scale above hitches while it moves).
+        static const bool appleDefault = ConfigValue("scene_dynamic") != "0";
+#else
+        static const bool appleDefault = false;
+#endif
+        static const bool dynShare = !fixedShare && (appleDefault || (getenv("BO3_SCENE_DYNAMIC") && *getenv("BO3_SCENE_DYNAMIC") == '1') || ConfigValue("scene_dynamic") == "1");
         static uint64_t drawsPrev2 = 0;
         static int sceneRun = 0, goodRun = 0;
         static int step = 0;
