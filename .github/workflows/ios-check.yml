@@ -7,7 +7,8 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: macos-14   # pinned arm64 Apple silicon
+    timeout-minutes: 300   # generous ceiling; queue wait must not guillotine the job at 15m
     continue-on-error: true   # informational while the port is being started
     steps:
       - uses: actions/checkout@v4
