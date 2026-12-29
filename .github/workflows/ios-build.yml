@@ -13,7 +13,11 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15, macos-14, macos-26]
+    runs-on: ${{ inputs.runner || matrix.runner }}
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
