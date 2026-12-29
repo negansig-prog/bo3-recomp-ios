@@ -4,11 +4,6 @@
 name: iOS build
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: Runner label. macos-15-intel = Intel pool (healthy, cross-compiles the same arm64 IPA). macos-latest / macos-26 = arm64 pools (currently capacity-contended).
-        required: false
-        default: macos-15-intel
 permissions:
   contents: read
 jobs:
@@ -17,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15-intel, macos-15, macos-14, macos-26]
-    runs-on: ${{ inputs.runner || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
@@ -76,5 +71,5 @@ jobs:
           ls -la *.ipa; ls build-ios/bo3.app/Frameworks
       - uses: actions/upload-artifact@v4
         with:
-          name: bo3-ipa
+          name: bo3-ipa-${{ matrix.runner }}
           path: BO3-Recomp-0.2-build${{ github.run_number }}.ipa
