@@ -8,12 +8,12 @@ on:
       runner:
         description: Runner label. macos-15-intel = Intel pool (healthy, cross-compiles the same arm64 IPA). macos-latest / macos-26 = arm64 pools (currently capacity-contended).
         required: false
-        default: macos-latest
+        default: macos-15-intel
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
@@ -59,21 +59,11 @@ jobs:
         run: |
           tools/ios_patch_ppc.sh ppc/zm
           tools/ios_patch_ppc.sh ppc/mp
-      - name: ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/ccache
-          key: ccache-ios-app-${{ github.run_id }}
-          restore-keys: |
-            ccache-ios-app-
-            ccache-ios-zm-
       - name: Configure
         run: |
-          brew install ccache >/dev/null || true
-          ccache --max-size=2G
           cmake -S . -B build-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DBO3_PUBLIC=ON -DBO3_BUILD_NUMBER=${{ github.run_number }} -DBO3_DEFAULT_SUPABASE_URL="${{ secrets.SUPABASE_URL }}" -DBO3_DEFAULT_SUPABASE_KEY="${{ secrets.SUPABASE_KEY }}" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+            -DBO3_PUBLIC=ON -DBO3_BUILD_NUMBER=${{ github.run_number }} -DBO3_DEFAULT_SUPABASE_URL="${{ secrets.SUPABASE_URL }}" -DBO3_DEFAULT_SUPABASE_KEY="${{ secrets.SUPABASE_KEY }}"
       - name: Build (the recompiled game code takes a long time the first time)
         run: cmake --build build-ios --target bo3 -- -j3
       - name: Package the .ipa
