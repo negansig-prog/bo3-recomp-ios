@@ -8,12 +8,12 @@ on:
       runner:
         description: Runner label. macos-15-intel = Intel pool (healthy, cross-compiles the same arm64 IPA). macos-latest / macos-26 = arm64 pools (currently capacity-contended).
         required: false
-        default: macos-15-intel
+        default: macos-latest
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
@@ -69,7 +69,7 @@ jobs:
             ccache-ios-zm-
       - name: Configure
         run: |
-          brew install ccache ninja >/dev/null
+          brew install ccache >/dev/null || true
           ccache --max-size=2G
           cmake -S . -B build-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
