@@ -17,14 +17,17 @@ jobs:
       - name: Third-party sources (pinned like tools/fetch_deps.sh)
         run: |
           mkdir -p thirdparty
-          clone() { git clone -q --filter=blob:none "$2" "$1" && git -C "$1" checkout -q "$3"; }
+          clone() { if [ -d "$1/.git" ]; then git -C "$1" checkout -q "$3"; else git clone -q --filter=blob:none "$2" "$1" && git -C "$1" checkout -q "$3"; fi }
           clone thirdparty/SDL3 https://github.com/libsdl-org/SDL.git a8589a8
+          # LLVM clang rejects retain properties on dispatch_queue_t (not an ObjC object type under ARC).
+          # The queue is created with dispatch_queue_create (+1) and kept for the process lifetime, so assign is safe.
+          sed -i '' 's/(nonatomic, retain) dispatch_queue_t bleSerialQueue/(nonatomic, assign) dispatch_queue_t bleSerialQueue/' thirdparty/SDL3/src/hidapi/ios/hid.m
           clone thirdparty/glslang https://github.com/KhronosGroup/glslang.git 83f75db
           clone thirdparty/Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git 88487f6
           clone thirdparty/volk https://github.com/zeux/volk.git b8f91c0
           clone thirdparty/stb https://github.com/nothings/stb.git 9600522
-          curl -sL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz | tar xz -C thirdparty && mv thirdparty/zstd-1.5.7 thirdparty/zstd
-          git clone -q --recursive https://github.com/hedge-dev/XenonRecomp.git tools/XenonRecomp
+          [ -d thirdparty/zstd ] || { curl -sL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz | tar xz -C thirdparty && mv thirdparty/zstd-1.5.7 thirdparty/zstd; }
+          [ -d tools/XenonRecomp/.git ] || git clone -q --recursive https://github.com/hedge-dev/XenonRecomp.git tools/XenonRecomp
           git -C tools/XenonRecomp checkout -q ddd128b && git -C tools/XenonRecomp submodule update -q --init --recursive
           # glslang's spirv-opt (the translated shaders are optimised before the driver / Metal sees them): spirv-tools + headers at glslang's known_good commits
           clone thirdparty/glslang/External/spirv-tools https://github.com/KhronosGroup/SPIRV-Tools.git ef96ed763b43b59b33b31b362f09a02b729fa1c9
@@ -61,6 +64,7 @@ jobs:
           tools/ios_patch_ppc.sh ppc/mp
       - name: Configure
         run: |
+          rm -rf build-ios/Payload build-ios/bo3.app *.ipa
           cmake -S . -B build-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DBO3_PUBLIC=ON -DBO3_BUILD_NUMBER=${{ github.run_number }} -DBO3_DEFAULT_SUPABASE_URL="${{ secrets.SUPABASE_URL }}" -DBO3_DEFAULT_SUPABASE_KEY="${{ secrets.SUPABASE_KEY }}"
@@ -68,6 +72,7 @@ jobs:
         run: cmake --build build-ios --target bo3 -- -j3
       - name: Package the .ipa
         run: |
+          rm -rf Payload *.ipa
           mkdir -p Payload && cp -R build-ios/bo3.app Payload/ && zip -qr BO3-Recomp-0.2-build${{ github.run_number }}.ipa Payload
           ls -la *.ipa; ls build-ios/bo3.app/Frameworks
       - uses: actions/upload-artifact@v4
