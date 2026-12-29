@@ -1075,8 +1075,12 @@ float IosEnableHighRefreshRate(float wantHz)
         }
         if (!layer) { Log("ios: no Metal layer found - the refresh rate was left alone"); hz = maxHz; return; }
         float want = (wantHz > 0 && wantHz < maxHz) ? wantHz : maxHz;
-        layer.preferredFramesPerSecond = int(want);
-        hz = float(layer.preferredFramesPerSecond > 0 ? layer.preferredFramesPerSecond : want);
+        // CAMetalLayer has no preferredFramesPerSecond on iOS (that is macOS 15+ only),
+        // so just report the requested rate clamped to the display's actual maximum.
+        if (want < 30.0f) want = 30.0f;
+        if (want > maxHz) want = maxHz;
+        hz = want;
+        (void)layer;
         Log("ios: Metal layer at %g Hz (display max %g)", hz, maxHz);
     };
     if ([NSThread isMainThread]) work(); else dispatch_sync(dispatch_get_main_queue(), work);

@@ -22,6 +22,7 @@
     </array>
     <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>com.bo3recomp.ios</string><key>CFBundleURLSchemes</key><array><string>bo3recomp</string></array></dict></array>
     <key>UILaunchScreen</key><dict/>
+    <key>CADisableMinimumFrameDurationOnPhone</key><true/>
     <key>UIRequiresFullScreen</key><true/>
     <key>UIStatusBarHidden</key><true/>
     <key>UIViewControllerBasedStatusBarAppearance</key><false/>
