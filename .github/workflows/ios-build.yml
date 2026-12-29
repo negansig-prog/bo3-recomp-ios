@@ -8,11 +8,7 @@ permissions:
   contents: read
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15-intel, macos-15, macos-14, macos-26]
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, macos-local]
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
@@ -50,8 +46,13 @@ jobs:
           tools/fetch_moltenvk_ios.sh
       - name: Download recompiled PPC sources
         run: |
-          test -n "${{ secrets.PPC_ZIP_URL }}" || { echo "PPC_ZIP_URL secret is empty"; exit 1; }
-          curl -fSL "${{ secrets.PPC_ZIP_URL }}" -o /tmp/ppc_backup.zip
+          if [ -f /Users/protein/ppc_backup.zip ]; then
+            echo "using local ppc_backup.zip on the self-hosted runner"
+            cp /Users/protein/ppc_backup.zip /tmp/ppc_backup.zip
+          else
+            test -n "${{ secrets.PPC_ZIP_URL }}" || { echo "PPC_ZIP_URL secret is empty and no local zip"; exit 1; }
+            curl -fSL "${{ secrets.PPC_ZIP_URL }}" -o /tmp/ppc_backup.zip
+          fi
           unzip -oq /tmp/ppc_backup.zip
           ls -la ppc/mp ppc/zm | head -n 10
       - name: Mach-O has no symbol aliases
@@ -71,5 +72,5 @@ jobs:
           ls -la *.ipa; ls build-ios/bo3.app/Frameworks
       - uses: actions/upload-artifact@v4
         with:
-          name: bo3-ipa-${{ matrix.runner }}
+          name: bo3-ipa-selfhosted
           path: BO3-Recomp-0.2-build${{ github.run_number }}.ipa
