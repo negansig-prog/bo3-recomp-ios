@@ -551,10 +551,9 @@ void ParserWait(Pred done)
     for (uint32_t spins = 0; !done(); spins++)
     {
         if (spins < 4000) CpuRelax();
-#ifdef __ANDROID__
-        else if (spins > 4200) std::this_thread::sleep_for(std::chrono::microseconds(50));   // (yield loops eat a core)
-#endif
-        else std::this_thread::yield();
+        // fps7: the yield() fall-through burned a P-core on iOS while the recorder lagged (the parser waited
+        // 5.7-13.6 ms/frame for it, 2.0 unresolved waits/frame) - sleep-backed backoff on every platform.
+        else if (spins > 4200) std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     s_parserWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }

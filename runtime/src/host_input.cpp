@@ -645,6 +645,21 @@ void DvarSet(double t)
                 items.push_back({ 0xD06C6541u, 0, 0.0f });   // r_dof_enable
                 items.push_back({ 0x1E4E736Bu, 0, 0.0f });   // r_motionblur
                 items.push_back({ 0xC2A98CB7u, 0, 0.0f });   // r_distortion
+                // fps7: simulation / FX / AI dvars from the queue audit (hashes = FNV-1a of the lowercase name,
+                // NUL included - the scheme the verified r_fog / r_dof_enable / sm_enable entries match). Whatever
+                // exists in the pool gets simplified; the rest log "NOT found" and cost nothing after that.
+                items.push_back({ 0xFDE28C42u, 0, 0.0f });   // fx_marks: no bullet / blood mark decals
+                items.push_back({ 0xA7C4E7D6u, 0, 0.0f });   // ragdoll_enable: no ragdoll physics
+                items.push_back({ 0xFF43E90Eu, 0, 0.0f });   // cg_drawShellshock
+                items.push_back({ 0x6F509EBEu, 0, 0.0f });   // r_drawSun
+                items.push_back({ 0x361ED305u, 0, 0.0f });   // r_zfeather
+                items.push_back({ 0x028BBBEAu, 0, 0.0f });   // fx_priority_enable
+                items.push_back({ 0x4AA965D5u, 0, 0.0f });   // ai_corpseCount (int: 0.0f = 0)
+                items.push_back({ 0xCDA0822Cu, 0, 0.0f });   // fx_drawEnts
+                items.push_back({ 0x725437C7u, 0, 0.0f });   // fx_drawParticles
+                items.push_back({ 0xAE2CE0DBu, 0, 0.0f });   // r_volumetricFogEnable
+                items.push_back({ 0x3425A79Eu, 0, 0.0f });   // r_dof_downsample
+                items.push_back({ 0x32B8B7E1u, 0, 0.0f });   // r_skipDecals
             }
         }
         for (const char* q = e; *q;)

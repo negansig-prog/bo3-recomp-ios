@@ -467,7 +467,10 @@ void ThreadPlace(const char* name)
     // cores) ask for the highest QoS class, which the scheduler runs on the performance cores. The worker threads keep the default class
     // (BO3_LITTLE_THREADS=<names> would give some of them the utility class, for experiments). BO3_BIG_THREADS=off turns it off.
     static const bool off = getenv("BO3_BIG_THREADS") && strcmp(getenv("BO3_BIG_THREADS"), "off") == 0;
-    static const char* big = getenv("BO3_BIG_THREADS") ? getenv("BO3_BIG_THREADS") : "Main,2_Backend,gpu-cp";
+    // fps7: 3_Server and the JQ Worker sim threads were the other 15-30 ms/frame guest_cpu_wait spenders on the
+    // A18/A19 - they join the user-interactive class so the scheduler keeps them off the efficiency cores while
+    // a frame is hot. BO3_BIG_THREADS still overrides the whole list.
+    static const char* big = getenv("BO3_BIG_THREADS") ? getenv("BO3_BIG_THREADS") : "Main,2_Backend,gpu-cp,3_Server,JQ Worker";
     static const char* little = getenv("BO3_LITTLE_THREADS");
     if (off || !name) return;
     auto listed = [&](const char* list) {

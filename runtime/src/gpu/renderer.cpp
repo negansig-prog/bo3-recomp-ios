@@ -1755,19 +1755,32 @@ void ResolveToMemory(VkCommandBuffer cmd, HostRT& src, int x0, int y0, int x1, i
         si.magFilter = si.minFilter = VK_FILTER_NEAREST;
         VK_CHECK(vkCreateSampler(g_vk.device, &si, nullptr, &pointSampler));
     }
-    VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    ai.descriptorPool = Cur().descPool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &r.resolveSetLayout;
-    VkDescriptorSet set;
-    if (vkAllocateDescriptorSets(g_vk.device, &ai, &set) != VK_SUCCESS) return;
+    // fps7: 17-20 resolves/frame each allocated a fresh descriptor set and pushed two vkUpdateDescriptorSets
+    // for the same (guest buffer, source image) pair. The set is cached per frame (the pool is reset in
+    // BeginFrame; g_frameSerial is monotonic): a repeat resolve of the same image rebinds nothing.
+    static std::unordered_map<uint64_t, VkDescriptorSet> s_resolveSets;
+    static uint64_t s_resolveSetFrame = ~0ull;
+    if (s_resolveSetFrame != g_frameSerial) { s_resolveSets.clear(); s_resolveSetFrame = g_frameSerial; }
+    const uint64_t viewKey = uint64_t(uintptr_t(src.img.view));
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    auto sit = s_resolveSets.find(viewKey);
+    if (sit != s_resolveSets.end()) set = sit->second;
+    if (!set)
+    {
+        VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        ai.descriptorPool = Cur().descPool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &r.resolveSetLayout;
+        if (vkAllocateDescriptorSets(g_vk.device, &ai, &set) != VK_SUCCESS) return;
+        VkDescriptorBufferInfo mem{ g_vk.guestBuffer, 0, VK_WHOLE_SIZE };
+        VkDescriptorImageInfo img{ pointSampler, src.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet w[2] = {};
+        w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &mem, nullptr };
+        w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img, nullptr, nullptr };
+        vkUpdateDescriptorSets(g_vk.device, 2, w, 0, nullptr);
+        s_resolveSets[viewKey] = set;
+    }
     VkTransition(cmd, src.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    VkDescriptorBufferInfo mem{ g_vk.guestBuffer, 0, VK_WHOLE_SIZE };
-    VkDescriptorImageInfo img{ pointSampler, src.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet w[2] = {};
-    w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &mem, nullptr };
-    w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img, nullptr, nullptr };
-    vkUpdateDescriptorSets(g_vk.device, 2, w, 0, nullptr);
     struct { int32_t rect[4]; uint32_t info[4]; } pc;
     pc.rect[0] = x0; pc.rect[1] = y0; pc.rect[2] = x1 - x0; pc.rect[3] = y1 - y0;
     pc.info[0] = destBase;
