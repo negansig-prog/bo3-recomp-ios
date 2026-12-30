@@ -363,6 +363,14 @@ if(IOS)
                 COMMAND ${CMAKE_COMMAND} -E copy_directory $<TARGET_BUNDLE_DIR:${g}> $<TARGET_BUNDLE_CONTENT_DIR:bo3>/Frameworks/${g}.framework)
         endif()
     endforeach()
+    # POST_BUILD only runs when the launcher itself relinks - but the game frameworks are rebuilt far more often
+    # than the launcher, which left the bundle with stale frameworks on incremental builds. This target (which bo3
+    # depends on) refreshes the bundle's copies whenever a framework changes.
+    add_custom_target(bo3_bundle_fw
+        COMMAND ${CMAKE_COMMAND} -E copy_directory $<TARGET_BUNDLE_DIR:bo3_mp> $<TARGET_BUNDLE_CONTENT_DIR:bo3>/Frameworks/bo3_mp.framework
+        COMMAND ${CMAKE_COMMAND} -E copy_directory $<TARGET_BUNDLE_DIR:bo3_zm> $<TARGET_BUNDLE_CONTENT_DIR:bo3>/Frameworks/bo3_zm.framework
+        DEPENDS bo3_mp bo3_zm)
+    add_dependencies(bo3 bo3_bundle_fw)
 endif()
 
 # Offline shader translator test (no game code).
