@@ -632,7 +632,6 @@ void DvarSet(double t)
                 items.push_back({ 0x7C6FEEA1u, 0, 4.0f });   // r_lodBiasRigid (verified)
                 items.push_back({ 0xFA9C54E1u, 0, 8.0f });   // r_lodScaleSkinned
                 items.push_back({ 0xA9507E8Cu, 0, 4.0f });   // r_lodBiasSkinned
-                items.push_back({ 0xA3272AF3u, 0, 65536.0f });   // r_zfar: nearer far plane -> less distant geometry
                 items.push_back({ 0xFC5F173Du, 0, 4096.0f });   // r_portalMinClipArea: small portals stop rendering
                 items.push_back({ 0x43AE6A0Du, 0, 0.0f });   // fx_enable: effects off
                 items.push_back({ 0xEAB888DAu, 0, 0.0f });   // r_drawDecals
@@ -688,6 +687,8 @@ void DvarSet(double t)
         float want = (ab && !g_ab) || (abSecs > 0 && !stateB) ? ReadF(it.addr + 0x28) : it.lod ? g_lodScale.load() : it.value;
         uint32_t v; memcpy(&v, &want, 4);
         if (GuestRead32(it.addr + 8) != v) { GuestWrite32(it.addr + 8, v); GuestWrite32(it.addr + 0x18, v); }
+        // (+0x18 holds a separate copy the game's renderer reads: only write it when it actually differs, so a
+        // settled value never dirties the guest page every second)
     }
 }
 

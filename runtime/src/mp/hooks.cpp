@@ -3,10 +3,12 @@
 // here replaces them while still allowing the original to be called.
 #include "guest.h"
 #include "job_backoff.h"
+#include <algorithm>   // std::max (FPS-limit cap returned to the game's frame-rate dvar hook)
 #include <chrono>
 #include <set>
 #include "host_input.h"
 #include "video_options.h"
+#include "gpu/renderer.h"   // GpuFrameLimit (the FPS-limit cap returned to the game's frame-rate dvar hook)
 #include "live_hooks.h"
 
 PPC_FUNC_IMPL(__imp__sub_82649010);
@@ -148,30 +150,28 @@ PPC_FUNC(sub_821B2E88)
 
 
 // Dvar_GetInt. The main loop (sub_8267F438) reads its frame-rate dvar once (100: it waits
-// 1000/100 ms after each frame's work, which caps the game near 60 fps). Returning a high
-// value removes that wait; the frame rate is then set by the emulated vsync (FPS limit option).
-// The game's simulation uses real elapsed time, so its speed does not change.
+// 1000/100 ms after each frame's work, which caps the game near 60 fps). The game's own cap
+// (60 / 100) is replaced by the selected FPS limit (FPS limit option, same as zm/hooks.cpp) so the
+// simulation threads pace to the target frame rate instead of spin-polling at 1000 Hz (4 cores
+// burned at 31-36 % in Main / 3_Server / JQ Worker). The game's simulation uses real elapsed
+// time, so its speed does not change. BO3_KEEP_MAXFPS=1 restores the old 1000 (vsync-paced).
 PPC_FUNC_IMPL(__imp__sub_826B8618);
 PPC_FUNC(sub_826B8618)
 {
     uint32_t dvar = ctx.r3.u32, lr = uint32_t(ctx.lr);
     __imp__sub_826B8618(ctx, base);
-    // client frame limiter (sub_8264DFD0: msec = 1000 / maxfps, maxfps = 60 -> 16 ms = 62.5 fps)
-    if (lr == 0x8264E024)
-    {
-        static const bool keep = getenv("BO3_KEEP_MAXFPS") != nullptr;
-        static int n = 0;
-        if (n++ < 3) Log("game: client max fps dvar %d%s", ctx.r3.s32, keep ? "" : " -> 1000 (paced by the vsync / FPS limit)");
-        if (!keep) ctx.r3.s64 = 1000;
-    }
     (void)dvar;
-    if (lr == 0x8267F4D8)
-    {
-        static const bool keep = getenv("BO3_KEEP_MAXFPS") != nullptr;
-        static int n = 0;
-        if (n++ < 2) Log("game: main loop frame-rate dvar %d%s", ctx.r3.s32, keep ? "" : " -> 1000 (paced by the vsync / FPS limit)");
-        if (!keep) ctx.r3.s64 = 1000;
-    }
+    static const bool keep = getenv("BO3_KEEP_MAXFPS") != nullptr;
+    if (keep) return;
+    // the limit follows the options at runtime; re-log only when it changes (and never spam)
+    const int cap = std::max(GpuFrameLimit(), 60);
+    const char* which = lr == 0x8264E024 ? "client max fps" : lr == 0x8267F4D8 ? "main loop frame-rate" : nullptr;
+    if (!which) return;
+    static int lastLogged = -1;
+    static int n = 0;
+    if (n++ < 3 || cap != lastLogged) Log("game: %s dvar %d -> %d (FPS limit)", which, ctx.r3.s32, cap);
+    if (cap != lastLogged) lastLogged = cap;
+    ctx.r3.s64 = cap;
 }
 
 // Client look from the gamepad (sub_822E3E38, CL_GamepadMove-like): per-frame view deltas are

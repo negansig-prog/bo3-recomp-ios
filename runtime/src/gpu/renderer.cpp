@@ -4177,14 +4177,16 @@ void UpdateOverlayNow()
         {
             lastCsvS = nowS;
             const double presMs = std::max(0.0, (r.presentMs - presentPrev) / frames); presentPrev = r.presentMs;
-            // (the engine's state counters reset on map load: clamp the deltas instead of underflowing into
-            // 595056260442243584-style values)
-            auto dl = [](uint64_t cur, uint64_t prev) { return double(cur >= prev ? cur - prev : cur); };
+            // the engine's state counters reset on map load: each delta is clamped and the raw counter is saved
+            // afterwards (scPrev below), so no counter can underflow into 595056260442243584-style values)
+            const uint64_t c0 = r.stateChanges[0], c2 = r.stateChanges[2], c3 = r.stateChanges[3];
+            const double d0 = c0 >= scPrev[0] ? double(c0 - scPrev[0]) : double(c0);
+            const double d2 = c2 >= scPrev[2] ? double(c2 - scPrev[2]) : double(c2);
+            const double d3 = c3 >= scPrev[3] ? double(c3 - scPrev[3]) : double(c3);
             fprintf(perfLog, "%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.1f,%.0f,%.0f,%d,%.3f\n",
                 nowS, fps, avgMs, waitMs, std::max(0.0, win * 1000.0 / frames - waitMs), gpu, presMs,
                 double(r.drawCount - draws0) / frames, double(r.resolveCount - resolves0) / frames,
-                dl(r.stateChanges[0], scPrev[0]) / frames,
-                (dl(r.stateChanges[2], scPrev[2]) + dl(r.stateChanges[3], scPrev[3])) / frames,
+                d0 / frames, (d2 + d3) / frames,
                 GpuFrameLimit(), double(g_scale));
             fflush(perfLog);
         }

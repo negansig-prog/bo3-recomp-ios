@@ -7,6 +7,8 @@
 #include "host_input.h"
 #include "video_options.h"
 #include "memory.h"
+#include "gpu/renderer.h"   // GpuFrameLimit (the FPS-limit cap returned to the game's frame-rate dvar hook)
+#include <algorithm>   // std::max
 #include <string>
 #include <vector>
 
@@ -52,8 +54,10 @@ PPC_FUNC(sub_821B2F40)
 
 // Frame-rate caps of the game (see mp/hooks.cpp): the client frame limiter (sub_82644DC8:
 // msec = 1000 / 60) and the main loop (sub_82675xxx: 1000 / 100) read their dvars through
-// Dvar_GetInt once. Returning 1000 removes both waits; the frame rate is then set by the
-// emulated vsync (FPS limit option). The simulation runs on real time: no speed change.
+// Dvar_GetInt once. The game's own cap (60 / 100) is replaced by the selected FPS limit (FPS
+// limit option) so the simulation threads pace to the target frame rate instead of spin-polling
+// at 1000 Hz (4 cores burned at 31-36 % in Main / 3_Server / JQ Worker). The simulation runs on
+// real time: no speed change. BO3_KEEP_MAXFPS=1 restores the old 1000 (fully vsync-paced).
 PPC_FUNC_IMPL(__imp__sub_826AC940);
 PPC_FUNC(sub_826AC940)
 {
@@ -63,9 +67,15 @@ PPC_FUNC(sub_826AC940)
     {
         static const bool keep = getenv("BO3_KEEP_MAXFPS") != nullptr;
         static int n = 0;
-        if (n++ < 4) Log("game: %s frame-rate dvar %d%s", lr == 0x82644E1C ? "client" : "main loop", ctx.r3.s32,
-            keep ? "" : " -> 1000 (paced by the vsync / FPS limit)");
-        if (!keep) ctx.r3.s64 = 1000;
+        if (!keep)
+        {
+            // the limit follows the options at runtime: re-log only when it changes (and never spam)
+            const int cap = std::max(GpuFrameLimit(), 60);
+            static int lastLogged = -1;
+            if (n++ < 4 || cap != lastLogged) Log("game: %s frame-rate dvar %d -> %d (FPS limit)", lr == 0x82644E1C ? "client" : "main loop", ctx.r3.s32, cap);
+            if (cap != lastLogged) lastLogged = cap;
+            ctx.r3.s64 = cap;
+        }
     }
 }
 

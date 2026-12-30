@@ -397,35 +397,21 @@ void VkSavePipelineCache()
     static std::mutex lock;
     std::lock_guard guard(lock);
     static size_t lastSize = 0;
-    size_t n = 0;
-    // MoltenVK's size probe (pPipelineData = NULL) comes back as VK_INCOMPLETE - it tries to write into the null
-    // buffer, logs "Failed to write 4 bytes to output stream! Wrote 0" and reports the size it needed. Treating
-    // anything but VK_SUCCESS as a failure here meant the cache was NEVER written to disk (every launch
-    // recompiled 4-12 s pipelines): accept VK_INCOMPLETE from the probe, and retry the real write with a larger
-    // buffer when the cache outgrew it between the two calls (that call reports the needed size in `got`).
-    VkResult probe = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &n, nullptr);
-    if (probe != VK_SUCCESS && probe != VK_INCOMPLETE) return;
-    if (n == 0 || n == lastSize) return;
-    for (int attempt = 0; attempt < 3; attempt++)
+    // No size probe: MoltenVK's null-buffer query returns VK_INCOMPLETE with n = 0 (the "Failed to write 4
+    // bytes to output stream! Wrote 0" log) and the two-call size/write race then failed with "need 0" - the
+    // cache never reached disk and every launch recompiled 4-12 s pipelines. Write straight into a fixed
+    // 32 MiB buffer instead; the call reports the bytes written (VK_INCOMPLETE when they exceeded it).
+    std::vector<char> blob(32u * 1024u * 1024u);
+    size_t got = blob.size();
+    const VkResult r2 = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &got, blob.data());
+    if (r2 != VK_SUCCESS && r2 != VK_INCOMPLETE) { LogWarn("vk: pipeline cache data failed (0x%X)", int(r2)); return; }
+    if (got == 0 || got == lastSize) return;
+    mkdir("shadercache", 0755);
+    if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
     {
-        std::vector<char> blob(n + n / 8 + 65536);
-        size_t got = blob.size();
-        VkResult r2 = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &got, blob.data());
-        if (r2 != VK_SUCCESS)
-        {
-            if (got > n) { n = got; continue; }   // (the cache grew again: retry with the size it reported)
-            LogWarn("vk: pipeline cache write failed (0x%X, need %zu)", int(r2), got);
-            return;
-        }
-        n = std::min<size_t>(got, blob.size());
-        mkdir("shadercache", 0755);
-        if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
-        {
-            bool ok = fwrite(blob.data(), 1, n, f) == n;
-            fclose(f);
-            if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0) { lastSize = n; CuratedUploadMaybe(); }
-        }
-        return;
+        bool ok = fwrite(blob.data(), 1, got, f) == got;
+        fclose(f);
+        if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0) { lastSize = got; CuratedUploadMaybe(); }
     }
 }
 
