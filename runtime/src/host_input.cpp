@@ -418,7 +418,6 @@ static const char* DvarNameFor(uint32_t h)
         case 0x31DCBADDu: return "cg_fov";
         case 0xFA9C54E1u: return "r_lodScaleSkinned";
         case 0xA9507E8Cu: return "r_lodBiasSkinned";
-        case 0xA3272AF3u: return "r_zfar";
         case 0xFC5F173Du: return "r_portalMinClipArea";
         case 0x43AE6A0Du: return "fx_enable";
         case 0xEAB888DAu: return "r_drawDecals";
