@@ -3038,13 +3038,9 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     const uint32_t msx = msaa == 2 ? 2 : 1, msy = MsaaRows(msaa);   // host pixels per scaled pixel (MSAA samples)
     uint32_t pitch = uint32_t(R(float(surface.surface_pitch) * ssx));
     if (!pitch) { r.skip[4]++; return; }
-    // fps5 (cool mode): colour-grading LUTs, bloom chains and small effect buffers (the < 256-sample
-    // pitches) only feed post-process - each of their draws starts its own pass (the 33-41 passes/frame
-    // of the fps4 telemetry). After the first seconds (so those textures hold real content, not garbage)
-    // their draws are skipped in cool mode: the post textures keep their last content. memexport draws
-    // (video / skinning) are never cut - they write memory, not a small surface. BO3_COOL_PASS_CUT=0 off.
-    static const bool passCut = getenv("BO3_COOL_PASS_CUT") == nullptr || atoi(getenv("BO3_COOL_PASS_CUT")) != 0;
-    if (passCut && VideoOptionsCool() && surface.surface_pitch < 256 && !(vs->t.memexports || ps->t.memexports) && r.swapCount > 900) { r.skip[12]++; return; }
+    // fps6: the fps5 cool-mode pass cut (skipping < 256-pitch post-process surfaces: LUT / bloom) is gone -
+    // it skipped the HDR->LDR tonemap / LUT resolve and the 3D scene rendered pure black under the 2D HUD.
+    // (skip[12] stays allocated, unused, so the counter table below is untouched.)
     // Rows this draw can touch: the viewport bottom, limited by the scissor (both in guest
     // pixels, with the window offset) - the targets grow to that.
     uint32_t needRows;
@@ -4533,7 +4529,6 @@ static void AfterPresent()
             (unsigned long long)r.drawCount, (unsigned long long)r.resolveCount, r.shaders.size(), r.pipelines.size(),
             r.rts.size(), r.resolved.size());
         if (r.skip[11]) { Log("renderer: effects low: %.0f blended draws/frame skipped", r.skip[11] / 120.0); r.skip[11] = 0; }
-        if (r.skip[12]) { Log("renderer: cool pass cut: %.0f post-process draws/frame skipped (LUT / bloom surfaces)", r.skip[12] / 120.0); r.skip[12] = 0; }
         Log("renderer: %.1f passes/frame, %.2f MB/frame texture uploads, %llu memexport draws, %llu guest-write flushes", r.passCount / 120.0, TextureCacheUploadedBytes() / 120.0 / 1048576.0, (unsigned long long)r.memexportDraws, (unsigned long long)r.guestWriteFlushes);
         r.passCount = 0;
         if (getenv("BO3_PASS_STATS"))
