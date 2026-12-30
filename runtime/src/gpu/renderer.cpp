@@ -4058,10 +4058,13 @@ void UpdateOverlayNow()
             std::vector<uint32_t> steps;
             for (uint32_t s : {120u, 60u, 30u}) if (float(s) <= maxHz + 0.5f) steps.push_back(s);
             if (steps.empty()) steps = { uint32_t(maxHz) };
+            // Capture the range before handing the vector to Start(): it takes it by value, so afterwards `steps` is
+            // moved-from (empty) and steps.back() would load 4 bytes before the null data pointer - the SIGSEGV at
+            // 0xfffffffffffffffc on the very first swap (this block is Apple-only, so Android/Linux never hit it).
+            const uint32_t stepLo = steps.front(), stepHi = steps.back();
             g_gov.Start(std::move(steps), true, false);   // rate only; shadows stay on
             govWin0 = now;
-            Log("adaptive: governor started (%.0f Hz display, steps %u..%u)", double(maxHz),
-                (unsigned)steps.front(), (unsigned)steps.back());
+            Log("adaptive: governor started (%.0f Hz display, steps %u..%u)", double(maxHz), stepLo, stepHi);
         }
         if (govStarted)
         {
