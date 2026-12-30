@@ -19,6 +19,7 @@
 #include "host_input.h"
 #include "gpu/overlay.h"
 #include "log.h"
+#include "write_watch.h"
 
 #include <SDL3/SDL.h>
 
@@ -438,8 +439,18 @@ void VideoOptionsInit(SDL_Window* w)
 #else
     if (!s_scaleSet && !getenv("BO3_RENDER_SCALE")) { DesktopPreset(); if (s_cfg.renderScale < 0.99f) Save(); }
 #ifdef BO3_IOS
-    // (cool mode: only when nothing was configured yet - one key in the ini is the player's choice and wins)
-    if (!s_scaleSet && !s_shadowsSet && !s_fpsLimitSet && !s_fpsOverlaySet && !getenv("BO3_RENDER_SCALE") && !getenv("BO3_FPS_LIMIT") && !getenv("BO3_SHADOWS")) { IosCoolPreset(); Save(); }
+    // (fps5: the FPS-pill force-on below saves fps_overlay into the ini - on later starts that one key made
+    // the whole cool preset look "already configured" and the resolution stayed at the struct default 100 %
+    // (1280x720: the 20-28 ms gpu_exec of the fps4 telemetry). Apply the cool keys individually instead: a
+    // key the player set in the options panel (render_scale / shadows / fps_limit / cool_mode) still wins.)
+    {
+        bool coolApplied = false;
+        if (!s_scaleSet && !getenv("BO3_RENDER_SCALE")) { s_cfg.renderScale = 0.67f; coolApplied = true; }
+        if (!s_shadowsSet && !getenv("BO3_SHADOWS")) { s_cfg.shadows = 2; coolApplied = true; }
+        if (!s_fpsLimitSet && !getenv("BO3_FPS_LIMIT")) { s_cfg.fpsLimit = 120; coolApplied = true; }
+        if (!s_coolSet) { s_cfg.cool = 1; coolApplied = true; }
+        if (coolApplied) { Log("options: iOS cool preset: internal 67%% (%s), shadows off, %d fps cap, cool mode on", ScaleName(s_cfg.renderScale).c_str(), s_cfg.fpsLimit); Save(); }
+    }
     // the top-centre FPS pill is on by default on iOS: an old ini (fps_overlay=0 or 2) does not hide it - the
     // options panel still switches it live during the session (BO3_FPS keeps overriding at startup).
     if (!getenv("BO3_FPS") && s_cfg.fpsOverlay != 1) { s_cfg.fpsOverlay = 1; Save(); }
@@ -458,6 +469,12 @@ void VideoOptionsInit(SDL_Window* w)
     RendererSetOverlay(s_cfg.fpsOverlay);
     if (const char* e = getenv("BO3_FPS_LIMIT")) s_cfg.fpsLimit = std::clamp(atoi(e), 30, 480);
     GpuSetFrameLimit(s_cfg.fpsLimit);
+#ifdef BO3_IOS
+    // (fps5: cool mode drops the per-write mprotect / SIGSEGV trapping of texture memory (the 15-25 ms kernel
+    // exceptions of the fps4 guest_cpu_wait): the texture cache switches to staggered sparse / dense hashes
+    // instead. BO3_NO_WRITE_WATCH keeps the original watch for diagnostics.)
+    if (VideoOptionsCool() && getenv("BO3_NO_WRITE_WATCH") == nullptr) WatchSetTexArming(false);
+#endif
     {
         std::string im = ConfigValue("idle_minutes"), iff = ConfigValue("idle_fps");
         s_idleMinutes = im.empty() ? 5 : std::clamp(atoi(im.c_str()), 0, 240);

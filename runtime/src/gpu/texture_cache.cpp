@@ -1391,6 +1391,34 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
         static const bool watchVerify = getenv("BO3_WATCH_VERIFY") != nullptr;   // diagnostics: report missed changes
         if (WatchEnabled() && !denseHash)
         {
+            // fps5 (cool mode): with texture arming off there are no mprotect / SIGSEGV traps at all -
+            // streamed / per-frame entries (video, skinning targets) upload without hashing exactly like
+            // before, and everything else is checked by a staggered dense hash every 64 frames (the latency
+            // the sparse audit had for writes the watch could not see). That removes the per-write kernel
+            // exceptions (15-25 ms of the fps4 guest_cpu_wait) from the guest's hot paths. Arming on: the
+            // original untouched-pages path below (no memory read at all until a write).
+            if (!WatchTexArming() && e.hash != 0)
+            {
+                const bool streamed = e.untrusted || e.changeStreak >= 4;
+                if (streamed && bytes > 64 * 1024 && ((c.frameCounter + e.stagger) & 31) != 0)
+                {
+                    changed = true;   // upload the fresh content; the torn-read check after the decode guards it
+                    e.changeStreak++;
+                }
+                else if (((c.frameCounter + e.stagger) & 63) != 0) changed = false;
+                else
+                {
+                    uint64_t h = HashRange(src, bytes) ^ dims;
+                    changed = h != e.hash;
+                    e.hash = h;
+                    e.expectHash = e.untrusted ? h : 0;
+                    e.sparseHash = HashSparse(src, bytes) ^ dims;
+                    e.changeStreak = changed ? e.changeStreak + 1 : 0;
+                    if (changed && e.untrusted) g_vidUploads++;
+                }
+            }
+            else
+            {
             // Untouched pages: no memory read at all. Written (or first seen): re-armed, then hashed.
             // Writes it cannot see (GPU paths not reported) are caught by a sparse sample every
             // 64 frames.
@@ -1425,6 +1453,7 @@ bool ResolveFetch(VkCommandBuffer cmd, uint32_t t, TexKind kind, VkDescriptorIma
                 if (e.changeStreak >= 6 && bytes >= 256 * 1024 && bytes <= 4u * 1024 * 1024) e.untrusted = true;   // streamed every frame (video)
             }
             else changed = false;
+            }
         }
         else if (bytes <= 16 * 1024 || e.hash == 0 || denseHash)
         {

@@ -6,6 +6,11 @@
 // faults, marks the granule dirty and unprotects it.
 void WatchInit();
 bool WatchEnabled();
+// fps5 (cool mode): texture-change arming can be switched off without touching the buffer / shader memos:
+// the texture cache then skips WatchCheckAndArm entirely (no mprotect, no SIGSEGV per guest write) and
+// checks bound textures with staggered sparse / dense hashes instead.
+void WatchSetTexArming(bool on);
+bool WatchTexArming();
 // true: no write into [phys, phys + size) since this caller's previous check (`stamp`, 0 at
 // first). Otherwise the range is armed again (before the caller reads it), `stamp` updated and
 // false returned.

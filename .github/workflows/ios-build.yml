@@ -14,10 +14,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          # keep build-ios/ (the object cache + configure) on the self-hosted runner:
-          # checkout@v4 defaults to clean:true, which wiped the ~3h build tree once already.
-          clean: false
       - name: Third-party sources (pinned like tools/fetch_deps.sh)
         run: |
           mkdir -p thirdparty

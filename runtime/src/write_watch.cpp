@@ -148,6 +148,12 @@ void WatchInit()
 
 bool WatchEnabled() { return s_on; }
 
+// fps5: see write_watch.h - cool mode stops arming texture granules (the texture cache hashes instead);
+// the buffer / shader-memo watches keep working exactly as before.
+static std::atomic<bool> s_texArming{ true };
+void WatchSetTexArming(bool on) { if (s_texArming.exchange(on) != on) Log("memory: texture write arming %s (cool mode: staggered hashes instead of per-write traps)", on ? "on" : "off"); }
+bool WatchTexArming() { return s_texArming.load(); }
+
 bool WatchClean(uint32_t phys, uint32_t size, uint32_t stamp)
 {
     uint32_t g0, g1;

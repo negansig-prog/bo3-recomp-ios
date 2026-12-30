@@ -149,7 +149,7 @@ struct R
     std::vector<VkSemaphore> presentReady;
     uint32_t frameIndex = 0;
     uint64_t swapCount = 0, drawCount = 0, resolveCount = 0, skipped = 0, vertCount = 0;
-    uint64_t skip[12] = {};
+    uint64_t skip[13] = {};   // (skip[12]: cool-mode post-process pass cut - fps5)
     uint64_t passCount = 0;   // reasons a draw was dropped (see RendererDraw)
 
     std::unordered_map<uint64_t, std::unique_ptr<ShaderEntry>> shaders;
@@ -1011,6 +1011,7 @@ static void PipeListLoad()
     s_pl.f = fopen(kPipeListPath, "ab");
     for (auto& d : all) s_pl.seen.insert(std::string((const char*)&d, sizeof(d)));
     s_pl.list = std::move(all);
+    if (!s_pl.list.empty()) Log("renderer: pipeline list %s: %zu pipelines queued for the prewarm (new keys - zm_zod included - are appended at first use and covered by the next boot)", kPipeListPath, s_pl.list.size());
 }
 
 static void PipeListRecord(const PipelineDesc& d)
@@ -3037,6 +3038,13 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     const uint32_t msx = msaa == 2 ? 2 : 1, msy = MsaaRows(msaa);   // host pixels per scaled pixel (MSAA samples)
     uint32_t pitch = uint32_t(R(float(surface.surface_pitch) * ssx));
     if (!pitch) { r.skip[4]++; return; }
+    // fps5 (cool mode): colour-grading LUTs, bloom chains and small effect buffers (the < 256-sample
+    // pitches) only feed post-process - each of their draws starts its own pass (the 33-41 passes/frame
+    // of the fps4 telemetry). After the first seconds (so those textures hold real content, not garbage)
+    // their draws are skipped in cool mode: the post textures keep their last content. memexport draws
+    // (video / skinning) are never cut - they write memory, not a small surface. BO3_COOL_PASS_CUT=0 off.
+    static const bool passCut = getenv("BO3_COOL_PASS_CUT") == nullptr || atoi(getenv("BO3_COOL_PASS_CUT")) != 0;
+    if (passCut && VideoOptionsCool() && surface.surface_pitch < 256 && !(vs->t.memexports || ps->t.memexports) && r.swapCount > 900) { r.skip[12]++; return; }
     // Rows this draw can touch: the viewport bottom, limited by the scissor (both in guest
     // pixels, with the window offset) - the targets grow to that.
     uint32_t needRows;
@@ -3181,8 +3189,14 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     {
         // a draw that writes memory (memexport: BO3's video decoding, skinning) is never skipped -
         // its results feed later frames (a skipped one corrupts the video until its next key frame)
+        // - EXCEPT during live gameplay (fps5): there a missing pipeline must never block the guest
+        // command processor for the seconds a build takes (the 3.3-4.0 s "slow pipeline" stalls); the
+        // draw is skipped (skip[6]) and the background builder delivers it 1-2 frames later. The wait
+        // stays for the loading screen / preload / prewarm, where a skipped memexport would corrupt the
+        // video for long. BO3_MX_WAIT_FORCE=1 restores the wait during gameplay.
+        const bool liveGame = r.swapCount > 600 && !s_prewarmActive.load() && !PreloadMode() && !getenv("BO3_MX_WAIT_FORCE");
         auto t0 = std::chrono::steady_clock::now();
-        while (!pipe && std::chrono::steady_clock::now() - t0 < MemexportWaitCap())
+        while (!pipe && !liveGame && std::chrono::steady_clock::now() - t0 < MemexportWaitCap())
         {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
             pipe = GetPipeline(pd);
@@ -4168,9 +4182,10 @@ void UpdateOverlayNow()
         const double waitMs = (g_cpIdleTotalMs - idle0) / frames;   // guest-side (command processor idle) per frame
         if (!perfLog)
         {
-            const bool fresh = access("perf_log.csv", F_OK) != 0;
-            perfLog = fopen("perf_log.csv", "a");
-            if (perfLog && fresh)
+            // fps5: "w" - truncated at boot, so every test run gets a clean standalone CSV (old sessions no
+            // longer mix with new ones); the header is always written with it.
+            perfLog = fopen("perf_log.csv", "w");
+            if (perfLog)
                 fprintf(perfLog, "timestamp,fps,total_frame_ms,guest_cpu_wait_ms,cp_record_ms,gpu_exec_ms,present_wait_ms,draws,resolves,pipeline_binds,descriptor_updates,active_fps_cap,res_scale\n");
         }
         if (perfLog && nowS - lastCsvS >= 1.0)
@@ -4518,6 +4533,7 @@ static void AfterPresent()
             (unsigned long long)r.drawCount, (unsigned long long)r.resolveCount, r.shaders.size(), r.pipelines.size(),
             r.rts.size(), r.resolved.size());
         if (r.skip[11]) { Log("renderer: effects low: %.0f blended draws/frame skipped", r.skip[11] / 120.0); r.skip[11] = 0; }
+        if (r.skip[12]) { Log("renderer: cool pass cut: %.0f post-process draws/frame skipped (LUT / bloom surfaces)", r.skip[12] / 120.0); r.skip[12] = 0; }
         Log("renderer: %.1f passes/frame, %.2f MB/frame texture uploads, %llu memexport draws, %llu guest-write flushes", r.passCount / 120.0, TextureCacheUploadedBytes() / 120.0 / 1048576.0, (unsigned long long)r.memexportDraws, (unsigned long long)r.guestWriteFlushes);
         r.passCount = 0;
         if (getenv("BO3_PASS_STATS"))
