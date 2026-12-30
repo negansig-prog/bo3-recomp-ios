@@ -69,6 +69,7 @@ VideoConfig s_cfg;
 std::atomic<int> s_fovLive{ 0 };
 
 bool s_scaleSet = false;   // bo3recomp.ini already had a render_scale (the player or a previous start chose it)
+bool s_shadowsSet = false, s_fpsLimitSet = false, s_fpsOverlaySet = false;   // (the same for the other keys the iOS cool preset writes: a value in the ini counts as the player's choice)
 
 void Load()
 {
@@ -81,12 +82,12 @@ void Load()
         if (sscanf(line, "width=%d", &v) == 1) s_cfg.width = std::max(0, v);
         else if (sscanf(line, "height=%d", &v) == 1) s_cfg.height = std::max(0, v);
         else if (sscanf(line, "fullscreen=%d", &v) == 1) s_cfg.fullscreen = v != 0;
-        else if (float sv; sscanf(line, "render_scale=%f", &sv) == 1) { s_cfg.renderScale = std::clamp(sv, 0.25f, 1.0f); s_scaleSet = true; }   // (100% max: above the console resolution it adds nothing)
-        else if (sscanf(line, "fps_overlay=%d", &v) == 1) s_cfg.fpsOverlay = std::clamp(v, 0, 2);
-        else if (sscanf(line, "fps_limit=%d", &v) == 1) s_cfg.fpsLimit = std::clamp(v, 30, 480);
+        else if (float sv; sscanf(line, "render_scale=%f", &sv) == 1) { s_cfg.renderScale = std::clamp(sv, 0.25f, 2.0f); s_scaleSet = true; }   // (up to 200% = 1920x1080 internal: 900p / 1080p presets; above the console's 1280x720 it is supersampling)
+        else if (sscanf(line, "fps_overlay=%d", &v) == 1) { s_cfg.fpsOverlay = std::clamp(v, 0, 2); s_fpsOverlaySet = true; }
+        else if (sscanf(line, "fps_limit=%d", &v) == 1) { s_cfg.fpsLimit = std::clamp(v, 30, 480); s_fpsLimitSet = true; }
         else if (sscanf(line, "virtual_pad=%d", &v) == 1) s_cfg.virtualPad = v != 0;
         else if (sscanf(line, "fsr=%d", &v) == 1) s_cfg.fsr = 0;   // FSR 1 is parked for a later update (BO3_FSR=1 still forces it for tests)
-        else if (sscanf(line, "shadows=%d", &v) == 1) s_cfg.shadows = std::clamp(v, 0, 2);
+        else if (sscanf(line, "shadows=%d", &v) == 1) { s_cfg.shadows = std::clamp(v, 0, 2); s_shadowsSet = true; }
         else if (sscanf(line, "lite_shaders=%d", &v) == 1) s_cfg.liteShaders = v != 0;
         else if (float lv; sscanf(line, "lod_scale=%f", &lv) == 1) s_cfg.lod = lv > 1.0f ? 1 : 0;
         else if (sscanf(line, "fov=%d", &v) == 1) s_cfg.fov = v == 0 ? 0 : std::clamp(v, 55, 120);
@@ -260,8 +261,9 @@ std::string ScaleName(float sc)
     return b;
 }
 
-// the same choices in every port: 25 / 35 / 50 / 75 / 100 % (100% = 1280x720, the console's)
-const float kScales[] = { 0.25f, 0.35f, 0.5f, 0.75f, 1.0f };
+// the same choices in every port: 25 / 35 / 50 / 67 / 75 / 100 / 125 / 150 % (100% = 1280x720, the console's;
+// 67% is the iOS cool-mode default, 125% / 150% are the 900p / 1080p supersampling presets)
+const float kScales[] = { 0.25f, 0.35f, 0.5f, 0.67f, 0.75f, 1.0f, 1.25f, 1.5f };
 
 // shadows and light shaders
 void GraphicsDialog(SDL_Window* w)
@@ -305,7 +307,7 @@ void GraphicsDialog(SDL_Window* w)
 void RenderScaleDialog(SDL_Window* w)
 {
     std::vector<std::string> buttons;
-    for (float sc : kScales) buttons.push_back(ScaleName(sc) + (sc == 1.0f ? " consola" : ""));
+    for (float sc : kScales) buttons.push_back(ScaleName(sc) + (sc == 1.0f ? " consola 720p" : sc >= 1.4f ? " 1080p" : sc >= 1.1f ? " 900p" : (sc > 0.6f && sc < 0.7f) ? " frío" : ""));
     buttons.push_back("Volver");
     int id = Ask(w, "Resolución interna",
                  "Resolución interna actual: " + ScaleName(s_cfg.renderScale) +
@@ -382,6 +384,25 @@ static void AutoPreset()
 }
 #endif
 
+#ifdef BO3_IOS
+// "Max FPS / Cool Mode" (iOS, first start only - any key the player has in bo3recomp.ini counts as their choice and
+// is kept): the whole stack that holds 90-120 fps on a ProMotion iPhone - 67% internal resolution (858x482, upscaled;
+// the phone's GPU is what limits the run), shadows off (renderer.cpp skips the shadow-map draws entirely: quality 2),
+// a 120 fps cap (the emulated vsync follows it and the guest's own 60 Hz cap is already neutralised by the hooks),
+// and the FPS pill on. CADisableMinimumFrameDurationOnPhone in the Info.plist unlocks the 120 Hz display; the adaptive
+// governor steps the rate down (120/60/30) if the device cannot hold it, and scene_dynamic (on by default on Apple)
+// trades scene pixels for frames. DOF / motion blur / distortion are guest cvars with no host bridge yet - the shadow
+// maps and the scene resolution are the real GPU cost here. Off switch: the options panel (gear button).
+static void IosCoolPreset()
+{
+    if (!s_scaleSet) s_cfg.renderScale = 0.67f;
+    if (!s_shadowsSet) s_cfg.shadows = 2;
+    if (!s_fpsLimitSet) s_cfg.fpsLimit = 120;
+    if (!s_fpsOverlaySet) s_cfg.fpsOverlay = 1;
+    Log("options: iOS cool preset: internal 67%%, shadows off, %d fps cap, FPS pill on", s_cfg.fpsLimit);
+}
+#endif
+
 #ifndef __ANDROID__
 static void IniSetVideoKey(const char* key, const std::string& value);
 // First start on a PC / Mac with a weak integrated GPU (Intel UHD 6xx / HD Graphics: a Celeron N4020 ran the game at 15-18 fps at 100 % and 35 fps at
@@ -407,8 +428,12 @@ void VideoOptionsInit(SDL_Window* w)
     if (!s_scaleSet && !getenv("BO3_RENDER_SCALE")) { AutoPreset(); Save(); }
 #else
     if (!s_scaleSet && !getenv("BO3_RENDER_SCALE")) { DesktopPreset(); if (s_cfg.renderScale < 0.99f) Save(); }
+#ifdef BO3_IOS
+    // (cool mode: only when nothing was configured yet - one key in the ini is the player's choice and wins)
+    if (!s_scaleSet && !s_shadowsSet && !s_fpsLimitSet && !s_fpsOverlaySet && !getenv("BO3_RENDER_SCALE") && !getenv("BO3_FPS_LIMIT") && !getenv("BO3_SHADOWS")) { IosCoolPreset(); Save(); }
 #endif
-    if (const char* e = getenv("BO3_RENDER_SCALE")) s_cfg.renderScale = std::clamp(float(atof(e)), 0.25f, 1.0f);
+#endif
+    if (const char* e = getenv("BO3_RENDER_SCALE")) s_cfg.renderScale = std::clamp(float(atof(e)), 0.25f, 2.0f);
     RendererSetScale(s_cfg.renderScale);
     if (const char* e = getenv("BO3_SHADOWS")) s_cfg.shadows = std::clamp(atoi(e), 0, 2);
     RendererSetShadowQuality(s_cfg.shadows);
@@ -472,7 +497,7 @@ void FovDialog(SDL_Window* w)
 void FpsLimitDialog(SDL_Window* w)
 {
     // Two pages: the system message box does not open with more than ~8 buttons.
-    static const int kPage1[] = { 30, 60, 120, 144, 165 };
+    static const int kPage1[] = { 30, 60, 90, 120, 144 };
     static const int kPage2[] = { 240, 360, 480 };
     const std::string text = "Límite actual: " + std::to_string(s_cfg.fpsLimit) +
                              " FPS\n\nLa velocidad del juego no cambia (la simulación usa tiempo real). Por encima de 60 los FPS"

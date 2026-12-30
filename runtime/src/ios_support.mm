@@ -695,14 +695,16 @@ bool IosOptionsPanel(float* v, int padMode, int online)
         [col addArrangedSubview:control];
         [col setCustomSpacing:18 afterView:control];
     };
-    static const float kScales[] = { 0.25f, 0.35f, 0.5f, 0.75f, 1.0f };
-    NSInteger si = 4;
-    for (int i = 0; i < 5; i++) if (fabsf(v[0] - kScales[i]) < 0.02f) si = i;
-    row(es ? @"Resolución interna" : @"Internal resolution", MakeSeg(@[ @"25%", @"35%", @"50%", @"75%", @"100%" ], si, ^(NSInteger i) { v[0] = kScales[i]; }));
+    // (67% = the cool-mode default: 858x482 internal, upscaled - the phone's GPU is what limits the run;
+    //  100% is the console's 1280x720, 125% = 1600x900, 150% = 1920x1080)
+    static const float kScales[] = { 0.25f, 0.35f, 0.5f, 0.67f, 0.75f, 1.0f, 1.25f, 1.5f };
+    NSInteger si = 5;
+    for (int i = 0; i < 8; i++) if (fabsf(v[0] - kScales[i]) < 0.02f) si = i;
+    row(es ? @"Resolución interna" : @"Internal resolution", MakeSeg(@[ @"25%", @"35%", @"50%", @"67%", @"75%", @"720p", @"900p", @"1080p" ], si, ^(NSInteger i) { v[0] = kScales[i]; }));
     row(es ? @"Contador de FPS" : @"FPS counter", MakeSeg(@[ es ? @"No" : @"Off", @"FPS", es ? @"Detallado" : @"Detailed" ], std::clamp(int(v[1]), 0, 2), ^(NSInteger i) { v[1] = float(i); }));
-    static const float kLimits[] = { 30, 60, 120 };
-    NSInteger li = v[2] >= 100 ? 2 : v[2] >= 45 ? 1 : 0;
-    row(es ? @"Límite de FPS" : @"FPS limit", MakeSeg(@[ @"30", @"60", @"120" ], li, ^(NSInteger i) { v[2] = kLimits[i]; }));
+    static const float kLimits[] = { 30, 60, 90, 120 };
+    NSInteger li = v[2] >= 100 ? 3 : v[2] >= 75 ? 2 : v[2] >= 45 ? 1 : 0;
+    row(es ? @"Límite de FPS" : @"FPS limit", MakeSeg(@[ @"30", @"60", @"90", @"120" ], li, ^(NSInteger i) { v[2] = kLimits[i]; }));
     row(es ? @"Sombras" : @"Shadows", MakeSeg(@[ es ? @"Bajas" : @"Low", es ? @"Altas" : @"High", es ? @"Apagadas" : @"Off" ], std::clamp(int(v[4]), 0, 2), ^(NSInteger i) { v[4] = float(i); }));
     row(es ? @"Modelos lejanos" : @"Distant models", MakeSeg(@[ es ? @"Normales" : @"Normal", es ? @"Simplificados" : @"Simplified" ], v[8] > 0.5f ? 1 : 0, ^(NSInteger i) { v[8] = float(i); }));
     row(es ? @"Mando en pantalla" : @"On-screen controller",

@@ -147,6 +147,9 @@ void OverlayRecord(VkCommandBuffer cmd, VkImage target, VkExtent2D extent)
                         if (g[y * 5 + x] == '#') px[(2 + row * kCharH + y) * kImgW + 2 + col * kCharW + x] = color;
             }
         }
+        // a 1 px light border around the used area: high contrast against any scene behind it
+        for (uint32_t x = 0; x < s_w; x++) { px[x] = 0xFF606060; px[(s_h - 1) * kImgW + x] = 0xFF606060; }
+        for (uint32_t y = 0; y < s_h; y++) { px[y * kImgW] = 0xFF606060; px[y * kImgW + s_w - 1] = 0xFF606060; }
         VkTransition(cmd, s_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy bic{};
         bic.bufferRowLength = kImgW;
@@ -157,12 +160,18 @@ void OverlayRecord(VkCommandBuffer cmd, VkImage target, VkExtent2D extent)
     VkTransition(cmd, s_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     // scale 2x on screens of 1080p and up
     int sc = extent.height >= 1000 ? 3 : 2;
+    int bw = std::min(int(s_w) * sc, int(extent.width)), bh = std::min(int(s_h) * sc, int(extent.height));
+    // Top-centre, clear of the Dynamic Island / notch: in landscape the island sits on one of the
+    // short sides of the screen, so the top centre is always inside the safe area (the old fixed
+    // top-left position was clipped by it on iPhones). The margins keep it off the rounded corners.
+    int x0 = std::max(int(extent.width) / 2 - bw / 2, int(extent.width) / 40);
+    int y0 = std::max(int(extent.height) / 60, 12);
     VkImageBlit b{};
     b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     b.srcOffsets[1] = { int(s_w), int(s_h), 1 };
     b.dstSubresource = b.srcSubresource;
-    b.dstOffsets[0] = { 8, 8, 0 };
-    b.dstOffsets[1] = { std::min(8 + int(s_w) * sc, int(extent.width)), std::min(8 + int(s_h) * sc, int(extent.height)), 1 };
+    b.dstOffsets[0] = { x0, y0, 0 };
+    b.dstOffsets[1] = { x0 + bw, y0 + bh, 1 };
     vkCmdBlitImage(cmd, s_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
 }
 

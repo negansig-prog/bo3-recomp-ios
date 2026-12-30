@@ -4147,7 +4147,8 @@ void UpdateOverlayNow()
     char b[96];
     if (mode == 1)
     {
-        snprintf(b, sizeof(b), "FPS %.0f", fps);
+        // the pill: fps + frame time + the internal resolution it is drawn at (the 5x7 font has no '\u2022'; two spaces separate)
+        snprintf(b, sizeof(b), "FPS %.0f  %.1f MS  %ux%u", fps, avgMs, R(1280 * g_scale), R(720 * g_scale));
         lines.push_back(b);
     }
     else if (mode == 2)
