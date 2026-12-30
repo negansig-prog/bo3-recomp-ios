@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: [self-hosted, macos-local]
-    timeout-minutes: 360
+    timeout-minutes: 480
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
