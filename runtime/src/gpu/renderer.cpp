@@ -4078,8 +4078,11 @@ void UpdateOverlayNow()
         }
         if (govStarted && !govLocked)
         {
-            // frames of a shader preload / loading burst are not the device failing: drop the window
-            if (s_prewarmActive.load()) { govWin0 = now; govFrames = 0; govGpuMs = 0; }
+            // frames of a shader preload / loading burst are not the device failing: drop the window. 90 / 120 in
+            // the options is the player's rate: skip the governor while it is set - checked EVERY window, not only
+            // at Start() (the boot cap was 60, so the Start()-time lock did not engage and the governor still
+            // downgraded 120 -> 60 -> 30 after the menu switched the cap to 120).
+            if (s_prewarmActive.load() || GpuFrameLimit() >= 90) { govWin0 = now; govFrames = 0; govGpuMs = 0; }
             else
             {
                 govFrames += 1;
@@ -4174,11 +4177,14 @@ void UpdateOverlayNow()
         {
             lastCsvS = nowS;
             const double presMs = std::max(0.0, (r.presentMs - presentPrev) / frames); presentPrev = r.presentMs;
+            // (the engine's state counters reset on map load: clamp the deltas instead of underflowing into
+            // 595056260442243584-style values)
+            auto dl = [](uint64_t cur, uint64_t prev) { return double(cur >= prev ? cur - prev : cur); };
             fprintf(perfLog, "%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.1f,%.0f,%.0f,%d,%.3f\n",
                 nowS, fps, avgMs, waitMs, std::max(0.0, win * 1000.0 / frames - waitMs), gpu, presMs,
                 double(r.drawCount - draws0) / frames, double(r.resolveCount - resolves0) / frames,
-                double(r.stateChanges[0] - scPrev[0]) / frames,
-                double(r.stateChanges[2] + r.stateChanges[3] - scPrev[2] - scPrev[3]) / frames,
+                dl(r.stateChanges[0], scPrev[0]) / frames,
+                (dl(r.stateChanges[2], scPrev[2]) + dl(r.stateChanges[3], scPrev[3])) / frames,
                 GpuFrameLimit(), double(g_scale));
             fflush(perfLog);
         }
@@ -4188,8 +4194,8 @@ void UpdateOverlayNow()
     char b[96];
     if (mode == 1)
     {
-        // the pill: fps + frame time + the internal resolution it is drawn at (the 5x7 font has no '\u2022'; two spaces separate)
-        snprintf(b, sizeof(b), "FPS %.0f  %.1f MS  %ux%u", fps, avgMs, R(1280 * g_scale), R(720 * g_scale));
+        // the pill: compact one-liner, fps + frame time (the 5x7 font has no '\u2022'; two spaces separate)
+        snprintf(b, sizeof(b), "FPS %.0f  %.1f MS", fps, avgMs);
         lines.push_back(b);
     }
     else if (mode == 2)

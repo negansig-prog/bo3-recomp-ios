@@ -161,15 +161,15 @@ void OverlayRecord(VkCommandBuffer cmd, VkImage target, VkExtent2D extent)
     // scale 2x on screens of 1080p and up
     int sc = extent.height >= 1000 ? 3 : 2;
     int bw = std::min(int(s_w) * sc, int(extent.width)), bh = std::min(int(s_h) * sc, int(extent.height));
-    // Top-centre, clear of the Dynamic Island / notch: in landscape the island sits on one of the
-    // short sides of the screen, so the top centre is always inside the safe area (the old fixed
-    // top-left position was clipped by it on iPhones). The margins keep it off the rounded corners.
-    int x0 = std::max(int(extent.width) / 2 - bw / 2, int(extent.width) / 40);
-    // Below the on-screen pad's top row: BACK / START sit at 24..39 and LT / LB / RT / RB at 40..69 logical
-    // points of a ~390pt-tall landscape screen (ios_support.mm layoutPad, s = H / 390), i.e. ~17.7 % of the
-    // height. 19 % clears all of them (and the Dynamic Island, which is on a short side in landscape) at any
-    // internal resolution, because both the swapchain and the pad view are proportional to the screen.
-    int y0 = std::max(int(extent.height * 0.19f), 56);
+    // Top-left corner of the 16:9 game frame, right where the left black bar ends (above LT, out of the
+    // middle of the screen): the swapchain is the full screen and the guest's 16:9 frame is centred in it, so
+    // the frame's left edge is (width - height * 16 / 9) / 2. On screens without side bars this keeps x = 8
+    // (clear of the rounded corner); y stays above the LT row and clear of the Dynamic Island / notch, which
+    // sit on a short side, vertically centred in landscape.
+    const int frameW = int(extent.height * 16.0f / 9.0f);
+    int x0 = extent.width > frameW ? int((extent.width - frameW) / 2) : 0;
+    if (x0 < 8) x0 = 8;
+    int y0 = std::max(int(extent.height * 0.05f), 14);
     VkImageBlit b{};
     b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     b.srcOffsets[1] = { int(s_w), int(s_h), 1 };

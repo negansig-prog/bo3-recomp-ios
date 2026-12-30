@@ -416,6 +416,17 @@ static const char* DvarNameFor(uint32_t h)
         case 0xC2A98CB7u: return "r_distortion";
         case 0x22116973u: return "sm_enable";
         case 0x31DCBADDu: return "cg_fov";
+        case 0xFA9C54E1u: return "r_lodScaleSkinned";
+        case 0xA9507E8Cu: return "r_lodBiasSkinned";
+        case 0xA3272AF3u: return "r_zfar";
+        case 0xFC5F173Du: return "r_portalMinClipArea";
+        case 0x43AE6A0Du: return "fx_enable";
+        case 0xEAB888DAu: return "r_drawDecals";
+        case 0x97ECAB69u: return "r_drawWater";
+        case 0x2E540D5Du: return "r_specular";
+        case 0xC54A8B7Fu: return "r_normalMap";
+        case 0x969D0153u: return "cg_brass";
+        case 0x7D9F0BDCu: return "r_aaAlpha";
     }
     return nullptr;
 }
@@ -611,13 +622,26 @@ void DvarSet(double t)
             e = "";
             if (VideoOptionsCool())
             {
-                // Cool mode (cool_mode=1, the iOS default): scene simplification straight in the engine's dvar pool,
-                // so the guest submits fewer objects and skips the shadow / DOF / motion-blur / distortion / cloud /
-                // fog passes itself (the host-side shadow-map skip and the tiny-draw culling complement it). Values
-                // are kept at +8 / +0x18 every second, so they survive map loads. Int dvars get 0.0f = int 0.
+                // Cool mode (cool_mode=1, the iOS default): aggressive scene simplification straight in the engine's
+                // dvar pool, so the guest PPC (Main / 3_Server / JQ Worker threads - 15-25 ms of guest_cpu_wait per
+                // frame) traverses and submits far fewer of the 3,500-6,600 draws. r_lodScaleRigid / r_lodBiasRigid
+                // are VERIFIED active in bo3_zm (bo3.log / dvar_log.txt); the rest are the FNV-1a hashes of BO3's
+                // skinned / culling / FX dvars - any that exist in the pool get simplified, the rest log "NOT found".
+                // Values are kept at +8 / +0x18 every second, so they survive map loads. Int dvars get 0.0f = int 0.
+                items.push_back({ 0xCA687E5Cu, 0, 8.0f });   // r_lodScaleRigid (verified): static models drop detail much sooner
+                items.push_back({ 0x7C6FEEA1u, 0, 4.0f });   // r_lodBiasRigid (verified)
+                items.push_back({ 0xFA9C54E1u, 0, 8.0f });   // r_lodScaleSkinned
+                items.push_back({ 0xA9507E8Cu, 0, 4.0f });   // r_lodBiasSkinned
+                items.push_back({ 0xA3272AF3u, 0, 65536.0f });   // r_zfar: nearer far plane -> less distant geometry
+                items.push_back({ 0xFC5F173Du, 0, 4096.0f });   // r_portalMinClipArea: small portals stop rendering
+                items.push_back({ 0x43AE6A0Du, 0, 0.0f });   // fx_enable: effects off
+                items.push_back({ 0xEAB888DAu, 0, 0.0f });   // r_drawDecals
+                items.push_back({ 0x97ECAB69u, 0, 0.0f });   // r_drawWater
+                items.push_back({ 0x2E540D5Du, 0, 0.0f });   // r_specular
+                items.push_back({ 0xC54A8B7Fu, 0, 0.0f });   // r_normalMap
+                items.push_back({ 0x969D0153u, 0, 0.0f });   // cg_brass: no shell casings
+                items.push_back({ 0x7D9F0BDCu, 0, 0.0f });   // r_aaAlpha
                 items.push_back({ 0x22116973u, 0, 0.0f });   // sm_enable: the engine's own shadow pass off
-                items.push_back({ 0x7C6FEEA1u, 0, 2.0f });   // r_lodBiasRigid
-                items.push_back({ 0x852D6BF7u, 0, 1.0f });   // r_lodBiasSkinned
                 items.push_back({ 0x545BC236u, 0, 0.0f });   // r_fog
                 items.push_back({ 0x2FF70064u, 0, 0.0f });   // fx_drawClouds
                 items.push_back({ 0xD06C6541u, 0, 0.0f });   // r_dof_enable

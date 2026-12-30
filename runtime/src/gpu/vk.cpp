@@ -398,19 +398,34 @@ void VkSavePipelineCache()
     std::lock_guard guard(lock);
     static size_t lastSize = 0;
     size_t n = 0;
-    if (vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &n, nullptr) != VK_SUCCESS || n == lastSize) return;
-    // the cache keeps growing while pipelines compile in the background: ask for some slack (MoltenVK answers
-    // VK_INCOMPLETE and writes nothing useful when the data outgrew the buffer between the two calls)
-    std::vector<char> blob(n + n / 8 + 65536);
-    size_t got = blob.size();
-    if (vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &got, blob.data()) != VK_SUCCESS) return;
-    n = got;
-    mkdir("shadercache", 0755);
-    if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
+    // MoltenVK's size probe (pPipelineData = NULL) comes back as VK_INCOMPLETE - it tries to write into the null
+    // buffer, logs "Failed to write 4 bytes to output stream! Wrote 0" and reports the size it needed. Treating
+    // anything but VK_SUCCESS as a failure here meant the cache was NEVER written to disk (every launch
+    // recompiled 4-12 s pipelines): accept VK_INCOMPLETE from the probe, and retry the real write with a larger
+    // buffer when the cache outgrew it between the two calls (that call reports the needed size in `got`).
+    VkResult probe = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &n, nullptr);
+    if (probe != VK_SUCCESS && probe != VK_INCOMPLETE) return;
+    if (n == 0 || n == lastSize) return;
+    for (int attempt = 0; attempt < 3; attempt++)
     {
-        bool ok = fwrite(blob.data(), 1, n, f) == n;
-        fclose(f);
-        if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0) { lastSize = n; CuratedUploadMaybe(); }
+        std::vector<char> blob(n + n / 8 + 65536);
+        size_t got = blob.size();
+        VkResult r2 = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &got, blob.data());
+        if (r2 != VK_SUCCESS)
+        {
+            if (got > n) { n = got; continue; }   // (the cache grew again: retry with the size it reported)
+            LogWarn("vk: pipeline cache write failed (0x%X, need %zu)", int(r2), got);
+            return;
+        }
+        n = std::min<size_t>(got, blob.size());
+        mkdir("shadercache", 0755);
+        if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
+        {
+            bool ok = fwrite(blob.data(), 1, n, f) == n;
+            fclose(f);
+            if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0) { lastSize = n; CuratedUploadMaybe(); }
+        }
+        return;
     }
 }
 
@@ -947,8 +962,10 @@ static bool CreateInstance(std::vector<const char*>& instExts)
     // loaded bo3env.txt; layer settings take precedence over MoltenVK's own environment variables)
     int32_t argBuffers = 1;
     int32_t syncSubmits = 0;   // vkQueueSubmit returns at once: the submit thread never blocks on Metal - the CPU-side win on the A-series
+    // Fast math OFF by default: the Xbox shaders produce NaN / Inf and expect them to survive (turning them into
+    // fast zeros rendered black checkerboard squares - measured on device). BO3_FASTMATH=1 opts back in.
     const char* fmEnv = getenv("BO3_FASTMATH");
-    int32_t fastMath = fmEnv && atoi(fmEnv) == 0 ? 0 : 1;   // (BO3_FASTMATH=0 restores the old default: the Xbox shaders' NaN / Inf turn into black dots - measured before)
+    int32_t fastMath = fmEnv ? atoi(fmEnv) : 0;
     VkLayerSettingEXT mvkArr[3] = {
         { "MoltenVK", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", VK_LAYER_SETTING_TYPE_INT32_EXT, 1, &argBuffers },
         { "MoltenVK", "MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", VK_LAYER_SETTING_TYPE_INT32_EXT, 1, &syncSubmits },
