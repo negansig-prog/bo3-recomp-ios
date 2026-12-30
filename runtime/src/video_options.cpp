@@ -48,6 +48,11 @@ struct VideoConfig
     float renderScale = 1.0f;          // internal resolution: 0.25 / 0.35 / 0.5 / 0.75 / 1 (= 1280x720, console, the maximum)
     int fpsOverlay = 0;                // 0 off, 1 FPS, 2 detailed
     int fpsLimit = 60;                 // frame rate limit (the console runs at 60)
+#ifdef BO3_IOS
+    int cool = 1;                      // cool mode: engine dvar scene simplification (DvarSet) + tiny-draw culling; on by default on iOS
+#else
+    int cool = 0;
+#endif
     float mouseSens = 1.0f;
     float mouseRatio = 2.0f;           // horizontal / vertical mouse sensitivity
     int fov = 0;                       // field of view (0 = game default)
@@ -69,7 +74,7 @@ VideoConfig s_cfg;
 std::atomic<int> s_fovLive{ 0 };
 
 bool s_scaleSet = false;   // bo3recomp.ini already had a render_scale (the player or a previous start chose it)
-bool s_shadowsSet = false, s_fpsLimitSet = false, s_fpsOverlaySet = false;   // (the same for the other keys the iOS cool preset writes: a value in the ini counts as the player's choice)
+bool s_shadowsSet = false, s_fpsLimitSet = false, s_fpsOverlaySet = false, s_coolSet = false;   // (the same for the other keys the iOS cool preset writes: a value in the ini counts as the player's choice)
 
 void Load()
 {
@@ -85,6 +90,7 @@ void Load()
         else if (float sv; sscanf(line, "render_scale=%f", &sv) == 1) { s_cfg.renderScale = std::clamp(sv, 0.25f, 2.0f); s_scaleSet = true; }   // (up to 200% = 1920x1080 internal: 900p / 1080p presets; above the console's 1280x720 it is supersampling)
         else if (sscanf(line, "fps_overlay=%d", &v) == 1) { s_cfg.fpsOverlay = std::clamp(v, 0, 2); s_fpsOverlaySet = true; }
         else if (sscanf(line, "fps_limit=%d", &v) == 1) { s_cfg.fpsLimit = std::clamp(v, 30, 480); s_fpsLimitSet = true; }
+        else if (sscanf(line, "cool_mode=%d", &v) == 1) { s_cfg.cool = v != 0; s_coolSet = true; }
         else if (sscanf(line, "virtual_pad=%d", &v) == 1) s_cfg.virtualPad = v != 0;
         else if (sscanf(line, "fsr=%d", &v) == 1) s_cfg.fsr = 0;   // FSR 1 is parked for a later update (BO3_FSR=1 still forces it for tests)
         else if (sscanf(line, "shadows=%d", &v) == 1) { s_cfg.shadows = std::clamp(v, 0, 2); s_shadowsSet = true; }
@@ -120,7 +126,7 @@ void Save()
         char line[1024];
         bool keep = false;
         int sect = 0;   // 1 [video], 2 [input]
-        static const char* kOwn[] = { "width", "height", "fullscreen", "render_scale", "fps_overlay", "fps_limit", "fov", "shadows",
+        static const char* kOwn[] = { "width", "height", "fullscreen", "render_scale", "fps_overlay", "fps_limit", "cool_mode", "fov", "shadows",
                                       "lite_shaders", "lod_scale", "fsr", "mouse_sens", "mouse_ratio", "virtual_pad" };
         while (fgets(line, sizeof(line), in))
         {
@@ -150,14 +156,16 @@ void Save()
     fprintf(f, "# BO3 Recomp - video options (F1 in game)\n[video]\nwidth=%d\nheight=%d\nfullscreen=%d\n"
                "# internal rendering resolution: 0.25, 0.35, 0.5, 0.75 or 1 (= 1280x720, console, the maximum)\nrender_scale=%.4g\n"
                "# performance overlay: 0 off, 1 FPS, 2 detailed (F2 cycles)\nfps_overlay=%d\n"
-               "# frame rate limit 30..480 (the game speed does not depend on it)\nfps_limit=%d\n# field of view (0 = game default)\nfov=%d\n"
+               "# frame rate limit 30..480 (the game speed does not depend on it)\nfps_limit=%d\n"
+               "# cool mode: engine-side scene simplification (shadows / DOF / motion blur / distortion / fog / clouds off) + tiny-draw culling\ncool_mode=%d\n"
+               "# field of view (0 = game default)\nfov=%d\n"
                "# shadow quality: 2 off (not drawn: weak GPUs), 1 high (full resolution at any internal resolution), 0 low (half)\nshadows=%d\n"
                "# light shaders: 1 = simpler float math, faster on weak GPUs / phones (rarely, a few black dots); next start\nlite_shaders=%d\n"
                "# distant models: 1 = the game's own detail distances, 4 = lower detail levels sooner (fewer vertices, ~5%% faster)\nlod_scale=%d\n"
                "# upscaling below the screen's resolution: 0 linear, 1 AMD FidelityFX Super Resolution 1\nfsr=%d\n%s"
                "[input]\nmouse_sens=%.2f\n# horizontal / vertical mouse sensitivity\nmouse_ratio=%.2f\n"
                "# on-screen controller (phone): 1 on, 0 off\nvirtual_pad=%d\n%s",
-            s_cfg.width, s_cfg.height, s_cfg.fullscreen ? 1 : 0, s_cfg.renderScale, s_cfg.fpsOverlay, s_cfg.fpsLimit, s_cfg.fov,
+            s_cfg.width, s_cfg.height, s_cfg.fullscreen ? 1 : 0, s_cfg.renderScale, s_cfg.fpsOverlay, s_cfg.fpsLimit, s_cfg.cool, s_cfg.fov,
             s_cfg.shadows, s_cfg.liteShaders ? 1 : 0, s_cfg.lod ? 4 : 1, s_cfg.fsr, extraVideo.c_str(), s_cfg.mouseSens, s_cfg.mouseRatio, s_cfg.virtualPad ? 1 : 0,
             extraInput.c_str());
     if (!others.empty()) fputs(others.c_str(), f);
@@ -399,7 +407,8 @@ static void IosCoolPreset()
     if (!s_shadowsSet) s_cfg.shadows = 2;
     if (!s_fpsLimitSet) s_cfg.fpsLimit = 120;
     if (!s_fpsOverlaySet) s_cfg.fpsOverlay = 1;
-    Log("options: iOS cool preset: internal 67%%, shadows off, %d fps cap, FPS pill on", s_cfg.fpsLimit);
+    if (!s_coolSet) s_cfg.cool = 1;
+    Log("options: iOS cool preset: internal 67%%, shadows off, %d fps cap, FPS pill on, cool mode %d", s_cfg.fpsLimit, s_cfg.cool);
 }
 #endif
 
@@ -431,6 +440,9 @@ void VideoOptionsInit(SDL_Window* w)
 #ifdef BO3_IOS
     // (cool mode: only when nothing was configured yet - one key in the ini is the player's choice and wins)
     if (!s_scaleSet && !s_shadowsSet && !s_fpsLimitSet && !s_fpsOverlaySet && !getenv("BO3_RENDER_SCALE") && !getenv("BO3_FPS_LIMIT") && !getenv("BO3_SHADOWS")) { IosCoolPreset(); Save(); }
+    // the top-centre FPS pill is on by default on iOS: an old ini (fps_overlay=0 or 2) does not hide it - the
+    // options panel still switches it live during the session (BO3_FPS keeps overriding at startup).
+    if (!getenv("BO3_FPS") && s_cfg.fpsOverlay != 1) { s_cfg.fpsOverlay = 1; Save(); }
 #endif
 #endif
     if (const char* e = getenv("BO3_RENDER_SCALE")) s_cfg.renderScale = std::clamp(float(atof(e)), 0.25f, 2.0f);
@@ -797,3 +809,7 @@ void VideoOptionsIdleTick(bool inputActive)
         GpuSetFrameLimit(s_idleFps);
     }
 }
+
+// Cool mode gate (cool_mode in bo3recomp.ini; 1 by default on iOS): read by DvarSet (host_input.cpp) and the
+// renderer's tiny-draw culling.
+int VideoOptionsCool() { return s_cfg.cool; }

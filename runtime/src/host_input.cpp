@@ -399,6 +399,57 @@ void DvarDump(double t)
     }
 }
 
+// The dvar names behind the hashes this build sets / logs: FNV-1a of the lower-cased name with the terminating
+// NUL (basis 0xE5770569, prime 0x1000193 - the game hashes them in sub_822C3E30; verified against the two known
+// ones: r_lodscalerigid = CA687E5C, cg_fov = 31DCBADD).
+static const char* DvarNameFor(uint32_t h)
+{
+    switch (h)
+    {
+        case 0xCA687E5Cu: return "r_lodScaleRigid";
+        case 0x7C6FEEA1u: return "r_lodBiasRigid";
+        case 0x852D6BF7u: return "r_lodBiasSkinned";
+        case 0x545BC236u: return "r_fog";
+        case 0x2FF70064u: return "fx_drawClouds";
+        case 0xD06C6541u: return "r_dof_enable";
+        case 0x1E4E736Bu: return "r_motionblur";
+        case 0xC2A98CB7u: return "r_distortion";
+        case 0x22116973u: return "sm_enable";
+        case 0x31DCBADDu: return "cg_fov";
+    }
+    return nullptr;
+}
+
+// dvar_log.txt (the app's data folder, next to bo3.log): the engine's dvar pool once the map has loaded - every
+// entry's hash, current value, default and flags, with the names we know. The exact list of the engine dvars this
+// build can drive from the host; written from t >= 25 s and refreshed every 5 minutes, appended (survives
+// force-quits, readable in the Files app).
+void DvarPoolLog(double t)
+{
+    static double next = 25.0;
+    if (t < next) return;
+    next = t + 300.0;
+    uint32_t fov = 0;
+    for (uint32_t a = 0x83000000; a < 0x84A00000; a += 4)
+        if (GuestRead32(a) == 0x31DCBADD && GuestRead32(a + 4) == 0x200 && GuestRead32(a + 8) != 0) { fov = a; break; }
+    if (!fov) return;
+    FILE* f = fopen("dvar_log.txt", "a");
+    if (!f) return;
+    int n = 0;
+    for (int i = -3000; i <= 3000 && n < 6000; i++)
+    {
+        uint32_t a = fov + i * 0x50;
+        if (a < 0x83000000 || a > 0x84A00000) continue;
+        uint32_t h = GuestRead32(a);
+        if (!h || (GuestRead32(a + 4) & 0xF00) != 0x200) continue;
+        const char* nm = DvarNameFor(h);
+        fprintf(f, "%08X  val %g  def %g  flags %08X  %s\n", h, ReadF(a + 8), ReadF(a + 0x28), GuestRead32(a + 4), nm ? nm : "");
+        n++;
+    }
+    fclose(f);   // flushed: survives a force-quit, readable in the Files app
+    Log("dvars: pool logged to dvar_log.txt (%d entries)", n);
+}
+
 // BO3_DVAR_FUZZ=<start s>,<window s>,<first>,<count>: finds the float dvars and, one at a time, sets each to its range's low and high
 // end for one window between two baseline windows, logging vertices / GPU time / fps per window - the dvars that cut the
 // vertex count (LOD scales and biases) stand out. Names are hashed in this build, so this is how they are found.
@@ -543,7 +594,7 @@ void DvarSet(double t)
     // it saturates. (The skinned scale and both biases had no effect.) The dvar names are hashed with FNV-1 (basis 0xE5770569, prime 0x1000193,
     // lower case, the terminating NUL included: sub_822C3E30 in the game) - this is how r_lod* were identified.
     static const char* e = getenv("BO3_DVAR_SET");
-    if (!e && !g_lodTouched.load()) return;   // (nothing asked: the game's own value stays)
+    if (!e && !g_lodTouched.load() && !VideoOptionsCool()) return;   // (nothing asked: the game's own value stays)
     static const double after = getenv("BO3_DVAR_SET_AFTER") ? atof(getenv("BO3_DVAR_SET_AFTER")) : 20.0;
     static double next = 0;
     struct Item { uint32_t hash, addr; float value; bool lod = false; };
@@ -554,7 +605,26 @@ void DvarSet(double t)
     if (!parsed)
     {
         parsed = true;
-        if (!e) { items.push_back({ 0xCA687E5Cu, 0, 1.0f, true }); e = ""; }
+        if (!e)
+        {
+            items.push_back({ 0xCA687E5Cu, 0, 1.0f, true });
+            e = "";
+            if (VideoOptionsCool())
+            {
+                // Cool mode (cool_mode=1, the iOS default): scene simplification straight in the engine's dvar pool,
+                // so the guest submits fewer objects and skips the shadow / DOF / motion-blur / distortion / cloud /
+                // fog passes itself (the host-side shadow-map skip and the tiny-draw culling complement it). Values
+                // are kept at +8 / +0x18 every second, so they survive map loads. Int dvars get 0.0f = int 0.
+                items.push_back({ 0x22116973u, 0, 0.0f });   // sm_enable: the engine's own shadow pass off
+                items.push_back({ 0x7C6FEEA1u, 0, 2.0f });   // r_lodBiasRigid
+                items.push_back({ 0x852D6BF7u, 0, 1.0f });   // r_lodBiasSkinned
+                items.push_back({ 0x545BC236u, 0, 0.0f });   // r_fog
+                items.push_back({ 0x2FF70064u, 0, 0.0f });   // fx_drawClouds
+                items.push_back({ 0xD06C6541u, 0, 0.0f });   // r_dof_enable
+                items.push_back({ 0x1E4E736Bu, 0, 0.0f });   // r_motionblur
+                items.push_back({ 0xC2A98CB7u, 0, 0.0f });   // r_distortion
+            }
+        }
         for (const char* q = e; *q;)
         {
             items.push_back({ uint32_t(strtoul(q, nullptr, 16)), 0, 0.0f });
@@ -575,7 +645,7 @@ void DvarSet(double t)
                 uint32_t a = fov + i * 0x50;
                 if (a >= 0x83000000 && a <= 0x84A00000 && GuestRead32(a) == it.hash && (GuestRead32(a + 4) & 0xF00) == 0x200) it.addr = a;
             }
-        for (auto& it : items) Log("dvar set: %08X %s (%g, default %g)", it.hash, it.addr ? "found" : "NOT found", it.lod ? g_lodScale.load() : it.value, it.addr ? ReadF(it.addr + 8) : 0.0f);
+        for (auto& it : items) Log("dvar set: %08X (%s) %s (%g, default %g)", it.hash, DvarNameFor(it.hash) ? DvarNameFor(it.hash) : "?", it.addr ? "found" : "NOT found", it.lod ? g_lodScale.load() : it.value, it.addr ? ReadF(it.addr + 8) : 0.0f);
         found = true;
     }
     // BO3_AB_TOGGLE (A/B inside one run, tools/ab_report.py): the values apply only in the [B] periods, the defaults in [A]
@@ -1082,6 +1152,7 @@ void HostInputUpdate()
     DvarSnap(t);
     DvarFuzz(t);
     DvarSet(t);
+    DvarPoolLog(t);
     // BO3_DUMP_AT=<seconds>,<addr>: dump 0x80 bytes as floats (diagnostics)
     if (static const char* da = getenv("BO3_DUMP_AT"); da)
     {

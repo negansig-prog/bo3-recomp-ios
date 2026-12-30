@@ -15,6 +15,7 @@
 #include <pthread/qos.h>
 #endif
 #include "../profiler.h"
+#include "../video_options.h"
 #include "shader_translator.h"
 #include "texture_cache.h"
 #include "overlay.h"
@@ -3626,6 +3627,9 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     sx0 = std::clamp(sx0, 0, limW); sx1 = std::clamp(sx1, 0, limW);
     sy0 = std::clamp(sy0, 0, limH); sy1 = std::clamp(sy1, 0, limH);
     if (sx1 <= sx0 || sy1 <= sy0) { r.skip[9]++; last = cur; last.sc = { { -1, -1 }, { 0, 0 } }; memset(&last.bc, 0xFF, sizeof(DynState) - offsetof(DynState, bc)); return; }
+    // cool mode: degenerate draws (a scissor of a few pixels) are dropped before any state is recorded - on the
+    // no-JIT iOS path a draw costs a full Vulkan state flush, and a 4x4 scissor is (almost) no pixels (r.skip[10]).
+    if (VideoOptionsCool() && uint64_t(sx1 - sx0) * uint64_t(sy1 - sy0) < 16) { r.skip[10]++; last = cur; last.sc = { { -1, -1 }, { 0, 0 } }; memset(&last.bc, 0xFF, sizeof(DynState) - offsetof(DynState, bc)); return; }
     cur.sc = { { sx0, sy0 }, { uint32_t(sx1 - sx0), uint32_t(sy1 - sy0) } };
     static const bool tinyScissor = getenv("BO3_DBG_TINY_SCISSOR") != nullptr;   // (diagnostics: no pixel work - what the vertices and passes cost alone)
     if (tinyScissor) cur.sc = { { 0, 0 }, { 1, 1 } };
@@ -4048,25 +4052,31 @@ void UpdateOverlayNow()
     if (!getenv("BO3_ADAPTIVE") || atoi(getenv("BO3_ADAPTIVE")) != 0)
     {
         static adaptive::Governor g_gov;
-        static bool govStarted = false;
+        static bool govStarted = false, govLocked = false;
         static double govFrames = 0, govGpuMs = 0;
         static clk::time_point govWin0 = now;
         if (!govStarted && VkMaxRefreshHz() > 0)
         {
             govStarted = true;
             const float maxHz = VkMaxRefreshHz();
+            const int userCap = GpuFrameLimit();
             std::vector<uint32_t> steps;
-            for (uint32_t s : {120u, 60u, 30u}) if (float(s) <= maxHz + 0.5f) steps.push_back(s);
+            // 90 / 120 selected in the options: the rate is the player's. A single step makes Governor::Start set
+            // m_rate = false (rate && steps.size() > 1), so nothing ever steps it again - no automatic 120 -> 60
+            // revert while the device is CPU-bound around 60 (the cap then only drops via the idle tick).
+            govLocked = userCap >= 90;
+            if (govLocked) steps = { uint32_t(userCap) };
+            else for (uint32_t s : {120u, 60u, 30u}) if (float(s) <= maxHz + 0.5f) steps.push_back(s);
             if (steps.empty()) steps = { uint32_t(maxHz) };
             // Capture the range before handing the vector to Start(): it takes it by value, so afterwards `steps` is
             // moved-from (empty) and steps.back() would load 4 bytes before the null data pointer - the SIGSEGV at
             // 0xfffffffffffffffc on the very first swap (this block is Apple-only, so Android/Linux never hit it).
             const uint32_t stepLo = steps.front(), stepHi = steps.back();
-            g_gov.Start(std::move(steps), true, false);   // rate only; shadows stay on
+            g_gov.Start(std::move(steps), !govLocked, false);   // rate only; shadows stay on
             govWin0 = now;
-            Log("adaptive: governor started (%.0f Hz display, steps %u..%u)", double(maxHz), stepLo, stepHi);
+            Log("adaptive: governor started (%.0f Hz display, steps %u..%u%s)", double(maxHz), stepLo, stepHi, govLocked ? ", locked at the player's cap" : "");
         }
-        if (govStarted)
+        if (govStarted && !govLocked)
         {
             // frames of a shader preload / loading burst are not the device failing: drop the window
             if (s_prewarmActive.load()) { govWin0 = now; govFrames = 0; govGpuMs = 0; }
@@ -4143,6 +4153,37 @@ void UpdateOverlayNow()
     double fps = frames / win, avgMs = win * 1000.0 / frames;
     double gpu = r.ovGpuMs / frames;
     double cpBusy = std::clamp(1.0 - (g_cpIdleTotalMs - idle0) / (win * 1000.0), 0.0, 1.0);
+    // per-second profiler log: perf_log.csv in the app's data folder (next to bo3.log / bo3recomp.ini, so it is
+    // readable in the Files app and survives force-quits - every row is fflushed). One row per second with the
+    // window's own numbers; written whatever the overlay mode is (the overlay only gates the on-screen text).
+    {
+        static FILE* perfLog = nullptr;
+        static double lastCsvS = 0;
+        static uint64_t scPrev[32] = {};
+        static double presentPrev = 0;
+        const double nowS = std::chrono::duration<double>(now.time_since_epoch()).count();
+        const double waitMs = (g_cpIdleTotalMs - idle0) / frames;   // guest-side (command processor idle) per frame
+        if (!perfLog)
+        {
+            const bool fresh = access("perf_log.csv", F_OK) != 0;
+            perfLog = fopen("perf_log.csv", "a");
+            if (perfLog && fresh)
+                fprintf(perfLog, "timestamp,fps,total_frame_ms,guest_cpu_wait_ms,cp_record_ms,gpu_exec_ms,present_wait_ms,draws,resolves,pipeline_binds,descriptor_updates,active_fps_cap,res_scale\n");
+        }
+        if (perfLog && nowS - lastCsvS >= 1.0)
+        {
+            lastCsvS = nowS;
+            const double presMs = std::max(0.0, (r.presentMs - presentPrev) / frames); presentPrev = r.presentMs;
+            fprintf(perfLog, "%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.1f,%.0f,%.0f,%d,%.3f\n",
+                nowS, fps, avgMs, waitMs, std::max(0.0, win * 1000.0 / frames - waitMs), gpu, presMs,
+                double(r.drawCount - draws0) / frames, double(r.resolveCount - resolves0) / frames,
+                double(r.stateChanges[0] - scPrev[0]) / frames,
+                double(r.stateChanges[2] + r.stateChanges[3] - scPrev[2] - scPrev[3]) / frames,
+                GpuFrameLimit(), double(g_scale));
+            fflush(perfLog);
+        }
+        for (int i = 0; i < 32; i++) scPrev[i] = r.stateChanges[i];
+    }
     std::vector<std::string> lines;
     char b[96];
     if (mode == 1)

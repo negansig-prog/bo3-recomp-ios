@@ -943,14 +943,23 @@ static bool CreateInstance(std::vector<const char*>& instExts)
     };
     // MoltenVK's own settings, through VK_EXT_layer_settings (the environment variables had no effect): Metal
     // argument buffers lift the 16-samplers-per-shader limit (the translator shares texture slots below 32)
-    static int32_t argBuffers = 1;
-    static VkLayerSettingEXT mvkSetting{ "MoltenVK", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", VK_LAYER_SETTING_TYPE_INT32_EXT, 1, &argBuffers };
-    static VkLayerSettingsCreateInfoEXT mvkSettings{ VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT, nullptr, 1, &mvkSetting };
+    // (locals, not statics: the fast-math choice reads the environment at instance creation, after main() has
+    // loaded bo3env.txt; layer settings take precedence over MoltenVK's own environment variables)
+    int32_t argBuffers = 1;
+    int32_t syncSubmits = 0;   // vkQueueSubmit returns at once: the submit thread never blocks on Metal - the CPU-side win on the A-series
+    const char* fmEnv = getenv("BO3_FASTMATH");
+    int32_t fastMath = fmEnv && atoi(fmEnv) == 0 ? 0 : 1;   // (BO3_FASTMATH=0 restores the old default: the Xbox shaders' NaN / Inf turn into black dots - measured before)
+    VkLayerSettingEXT mvkArr[3] = {
+        { "MoltenVK", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", VK_LAYER_SETTING_TYPE_INT32_EXT, 1, &argBuffers },
+        { "MoltenVK", "MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", VK_LAYER_SETTING_TYPE_INT32_EXT, 1, &syncSubmits },
+        { "MoltenVK", "MVK_CONFIG_FAST_MATH_ENABLED", VK_LAYER_SETTING_TYPE_INT32_EXT, 1, &fastMath },
+    };
+    VkLayerSettingsCreateInfoEXT mvkSettings{ VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT, nullptr, 3, mvkArr };
     if (have("VK_EXT_layer_settings") && !getenv("BO3_NO_ARG_BUFFERS"))
     {
         want("VK_EXT_layer_settings");
         ici.pNext = &mvkSettings;
-        Log("vk: MoltenVK: Metal argument buffers requested");
+        Log("vk: MoltenVK: argument buffers on, synchronous queue submits %s, fast math %s", syncSubmits ? "on" : "OFF", fastMath ? "on" : "off");
     }
     want("VK_KHR_portability_enumeration");
     want("VK_KHR_get_physical_device_properties2");

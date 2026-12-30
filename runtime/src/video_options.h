@@ -12,6 +12,9 @@ void VideoOptionsSetFullscreen(SDL_Window* w, bool on);
 void VideoOptionsCycleOverlay();   // F2: performance overlay off / FPS / detailed
 // Field of view override (0 = the game's own); read by the Dvar_GetInt hooks (mp/zm hooks.cpp).
 int VideoOptionsFov();
+// Cool mode (cool_mode in bo3recomp.ini, 1 by default on iOS): engine dvar scene simplification (DvarSet in
+// host_input.cpp) and the renderer's tiny-draw culling.
+int VideoOptionsCool();
 
 // The boot logo movie (Cinematic_Play "Global_Logo") is skipped when skip_intro=1 in bo3recomp.ini (the launchers' option) or BO3_SKIP_INTRO is set.
 bool VideoOptionsSkipIntro();

@@ -165,7 +165,11 @@ void OverlayRecord(VkCommandBuffer cmd, VkImage target, VkExtent2D extent)
     // short sides of the screen, so the top centre is always inside the safe area (the old fixed
     // top-left position was clipped by it on iPhones). The margins keep it off the rounded corners.
     int x0 = std::max(int(extent.width) / 2 - bw / 2, int(extent.width) / 40);
-    int y0 = std::max(int(extent.height) / 60, 12);
+    // Below the on-screen pad's top row: BACK / START sit at 24..39 and LT / LB / RT / RB at 40..69 logical
+    // points of a ~390pt-tall landscape screen (ios_support.mm layoutPad, s = H / 390), i.e. ~17.7 % of the
+    // height. 19 % clears all of them (and the Dynamic Island, which is on a short side in landscape) at any
+    // internal resolution, because both the swapchain and the pad view are proportional to the screen.
+    int y0 = std::max(int(extent.height * 0.19f), 56);
     VkImageBlit b{};
     b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     b.srcOffsets[1] = { int(s_w), int(s_h), 1 };
