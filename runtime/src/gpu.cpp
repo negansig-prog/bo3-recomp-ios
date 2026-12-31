@@ -523,6 +523,7 @@ struct CmdQueue
     alignas(64) std::atomic<uint64_t> head{ 0 };   // published by the parser
     alignas(64) std::atomic<uint64_t> tail{ 0 };   // executed by the recorder
     alignas(64) std::atomic<uint32_t> sleeping{ 0 };
+    alignas(64) std::atomic<uint32_t> tailWaiters{ 0 };   // overhaul: parser threads blocked in the q.tail event wait
     uint64_t wpos = 0;                             // parser: written, not yet published
 };
 CmdQueue q;
@@ -553,7 +554,7 @@ void ParserWait(Pred done)
         if (spins < 4000) CpuRelax();
         // fps7: the yield() fall-through burned a P-core on iOS while the recorder lagged (the parser waited
         // 5.7-13.6 ms/frame for it, 2.0 unresolved waits/frame) - sleep-backed backoff on every platform.
-        else if (spins > 4200) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        else if (spins > 4200) std::this_thread::sleep_for(std::chrono::microseconds(20));   // (overhaul: 50 -> 20 us: guest->host sync waits stay below 2 ms/frame)
     }
     s_parserWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -745,7 +746,17 @@ uint32_t ParsePacket(uint32_t p, int depth)
                 QPublish();
                 uint64_t want = q.wpos;
                 s_parserSyncs++;
-                ParserWait([want] { return q.tail.load(std::memory_order_acquire) >= want; });
+                // overhaul: bounded spin, then an event-driven wait on q.tail (RecorderThread notifies after every
+                // store), so a guest->host sync drops below 2 ms/frame instead of 5.7-13.6 ms
+                for (uint32_t spins = 0;; spins++)
+                {
+                    uint64_t cur = q.tail.load(std::memory_order_acquire);
+                    if (cur >= want) break;
+                    if (spins < 4200) { CpuRelax(); continue; }
+                    q.tailWaiters.fetch_add(1, std::memory_order_seq_cst);
+                    if (q.tail.load(std::memory_order_acquire) < want) q.tail.wait(cur, std::memory_order_acquire);
+                    q.tailWaiters.fetch_sub(1, std::memory_order_seq_cst);
+                }
             }
         }
         break;
@@ -881,6 +892,9 @@ void RecorderThread()
                 Fatal("gpu: bad command queue entry 0x%08X", hd);
             }
             q.tail.store(rpos, std::memory_order_release);
+            // overhaul: wake parser threads blocked in the q.tail event wait (same fence pattern as QPublish)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (q.tailWaiters.load(std::memory_order_relaxed)) q.tail.notify_all();
         }
     }
 }

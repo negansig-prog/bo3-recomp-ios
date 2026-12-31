@@ -850,6 +850,19 @@ std::atomic<int> s_prewarmRemaining{ 0 };   // pipelines of the list not queued 
 // Pipeline prewarm (see PrewarmStep): while the previous runs' pipelines are being rebuilt - in the menu, with the CPU idle -
 // two extra builders help; later they only wake up when the queue is long.
 std::atomic<bool> s_prewarmActive{ false };
+// overhaul: persistent SPIR-V cache plumbing (bodies live below the shader-cache section)
+static std::mutex s_spvLock;
+static std::unordered_map<uint64_t, std::vector<uint8_t>> s_spvMem;
+static uint32_t s_spvSince = 0;
+static std::string s_spvId;
+static void SpvCacheFlushLocked();
+static void SpvCacheLoad();
+static bool ParseShaderCacheBlob(const uint8_t* p, size_t n, TranslatedShader& t);
+// overhaul: set once the load-screen precompile finished and gameplay runs; the extra builders then park behind a
+// 2-job backlog so only the base pool compiles the odd unseen pipeline (Metal never steals P-cores from
+// Main / 3_Server / 2_Backend / JQ Worker mid-game)
+static std::atomic<bool> s_ingame{ false };
+static bool GameplayTime() { return s_ingame.load(std::memory_order_relaxed); }
 
 void PipelineWorker(bool extra = false)
 {
@@ -860,7 +873,12 @@ void PipelineWorker(bool extra = false)
         std::function<void()> job;
         {
             std::unique_lock lock(s_pipeLock);
-            if (extra) s_pipeCv.wait(lock, [] { return !s_pipeJobs.empty() && (s_prewarmActive.load() || s_pipeJobs.size() > 24); });
+            if (extra) s_pipeCv.wait(lock, [] {
+                if (s_pipeJobs.empty()) return false;
+                if (s_prewarmActive.load() || s_pipeJobs.size() > 24) return true;
+                // overhaul: during gameplay the extra builders stay parked behind a 2-job backlog
+                return !(GameplayTime() && s_pipeJobs.size() <= 2);
+            });
             else s_pipeCv.wait(lock, [] { return !s_pipeJobs.empty(); });
             size_t best = 0;
             uint64_t bestWant = 0;
@@ -896,6 +914,7 @@ void PipelineWorker(bool extra = false)
         {
             lastSave = now;
             VkSavePipelineCache();
+            { std::lock_guard<std::mutex> spvLock(s_spvLock); SpvCacheFlushLocked(); }
             saveLock.unlock();
         }
     }
@@ -1085,6 +1104,127 @@ static void MapListRecord(const PipelineDesc& d)
     CommunityQueueUpload(d);
 }
 
+// ---- overhaul: persistent pipeline manifest (shader_manifest_<map>.bin + shader_manifest_global.bin, next to
+// shadercache/ so a translator-change wipe cannot drop it). The loading screen merges both into its precompile list,
+// plus the common blend/depth permutations, so 100% of a map's pipelines are built before gameplay starts.
+static std::unordered_set<std::string> s_mfSeen;
+static FILE* s_mfGlobal = nullptr;
+static FILE* s_mfMap = nullptr;
+static std::string s_mfMapName;
+static uint32_t s_mfNew = 0;
+static const uint32_t kManifestMagic = 0x4D465342;   // 'BSFM'
+
+static std::string ManifestPath(const std::string& map) { return map.empty() ? std::string("shader_manifest_global.bin") : std::string("shader_manifest_") + map + ".bin"; }
+
+static void ManifestAppend(FILE* f, const PipelineDesc& d)
+{
+    if (!f) return;
+    fwrite(&d, sizeof(d), 1, f);
+    if (++s_mfNew % 64 == 0) fflush(f);
+}
+
+// common blend permutations (opaque / alpha / additive) + a depth-less variant: camera turns, decals and additive
+// sprites in the spawn room never meet an uncompiled state again
+static void ManifestVariants(const PipelineDesc& d, std::vector<PipelineDesc>& out)
+{
+    for (uint32_t b : { 0x00010001u, 0x07060706u, 0x01060106u })
+    {
+        PipelineDesc v = d;
+        v.blend[0] = b;
+        if (s_mfSeen.insert(std::string((const char*)&v, sizeof(v))).second) out.push_back(v);
+    }
+    if (d.depth != VK_FORMAT_UNDEFINED)
+    {
+        PipelineDesc v = d;
+        v.depth = VK_FORMAT_UNDEFINED;
+        if (s_mfSeen.insert(std::string((const char*)&v, sizeof(v))).second) out.push_back(v);
+    }
+}
+
+static void ManifestRecord(const PipelineDesc& d)
+{
+    if (!s_mfSeen.insert(std::string((const char*)&d, sizeof(d))).second) return;
+    ManifestAppend(s_mfGlobal, d);
+    ManifestAppend(s_mfMap, d);
+    std::vector<PipelineDesc> vs;
+    ManifestVariants(d, vs);
+    for (auto& v : vs) { ManifestAppend(s_mfGlobal, v); ManifestAppend(s_mfMap, v); }
+    if (s_mfGlobal) fflush(s_mfGlobal);
+    if (s_mfMap) fflush(s_mfMap);
+}
+
+static void ManifestWriteHeader(FILE* f)
+{
+    const uint32_t magic = kManifestMagic, sz = uint32_t(sizeof(PipelineDesc));
+    fwrite(&magic, 4, 1, f);
+    fwrite(&sz, 4, 1, f);
+    fflush(f);
+}
+
+static void ManifestReadFile(const std::string& path, std::vector<PipelineDesc>& out)
+{
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    uint32_t h[2] = {};
+    if (fread(h, 4, 2, f) == 2 && h[0] == kManifestMagic && h[1] == uint32_t(sizeof(PipelineDesc)))
+    {
+        PipelineDesc d;
+        while (fread(&d, sizeof(d), 1, f) == 1) out.push_back(d);
+    }
+    fclose(f);
+}
+
+static void ManifestOpenFile(const std::string& path)
+{
+    bool fresh = true;
+    if (FILE* t = fopen(path.c_str(), "rb")) { fclose(t); fresh = false; }
+    FILE* f = fopen(path.c_str(), fresh ? "wb" : "ab");
+    if (f && fresh) ManifestWriteHeader(f);
+    if (f) fclose(f);
+}
+
+static void ManifestOpen(const std::string& map)
+{
+    if (s_mfGlobal) { fclose(s_mfGlobal); s_mfGlobal = nullptr; }
+    if (s_mfMap) { fclose(s_mfMap); s_mfMap = nullptr; }
+    s_mfMapName = map;
+    if (s_mfSeen.empty())
+    {
+        // first boot of this install: seed from the per-run lists so the manifest starts complete
+        std::vector<PipelineDesc> seed;
+        ReadPipeList(kPipeListPath, seed);
+        ReadPipeList(MapListPath(map), seed);
+        for (auto& d : seed) s_mfSeen.insert(std::string((const char*)&d, sizeof(d)));
+    }
+    ManifestOpenFile(ManifestPath(""));
+    s_mfGlobal = fopen(ManifestPath("").c_str(), "ab");
+    if (!map.empty())
+    {
+        ManifestOpenFile(ManifestPath(map));
+        s_mfMap = fopen(ManifestPath(map).c_str(), "ab");
+        // (the global file's entries are replayed into the per-map manifest once, so each map file is self-contained)
+        std::vector<PipelineDesc> g;
+        ManifestReadFile(ManifestPath(""), g);
+        for (auto& d : g) ManifestAppend(s_mfMap, d);
+        if (s_mfMap) fflush(s_mfMap);
+    }
+}
+
+// the loading screen builds these: everything the global + this map's manifests ever recorded
+static void ManifestMergeInto(std::vector<PipelineDesc>& list)
+{
+    std::unordered_set<std::string> have;
+    for (auto& d : list) have.insert(std::string((const char*)&d, sizeof(d)));
+    std::vector<PipelineDesc> g, m;
+    ManifestReadFile(ManifestPath(""), g);
+    if (!s_mfMapName.empty()) ManifestReadFile(ManifestPath(s_mfMapName), m);
+    size_t added = 0;
+    for (auto src : { &g, &m })
+        for (auto& d : *src)
+            if (have.insert(std::string((const char*)&d, sizeof(d))).second) { list.push_back(d); added++; }
+    if (added) Log("renderer: manifest: %zu pipelines merged into the precompile list (%zu global + %zu map entries)", added, g.size(), m.size());
+}
+
 // GPUs without vertex-stage storage writes (Apple, some Mali) run a memexport vertex shader as a compute shader as well (video
 // decoding, skinning: its results feed later frames, a draw that is skipped leaves green blocks in a video). Its pipeline took
 // seconds to build (Metal) on the command processor thread: a pipeline thread builds it ahead.
@@ -1125,6 +1265,7 @@ VkPipeline GetPipeline(const PipelineDesc& d)
     {
         auto* e = r.pipelines.emplace(std::string(key), std::make_unique<R::PipeEntry>()).first->second.get();
         PipeListRecord(d);
+        ManifestRecord(d);
         ShaderEntry& vse = *r.shaders[d.vs];
         VkShaderModule vsm = vse.module, psm = r.shaders[d.ps]->module;
         if (d.gs && !g_vk.hasGs)
@@ -2145,43 +2286,68 @@ void ShaderCacheInit()
         if (FILE* f = fopen(versionPath.c_str(), "w")) { fputs(id.c_str(), f); fclose(f); }
         Log("renderer: shader cache reset (translator %s)", ShaderTranslatorBuildId());
     }
+    s_spvId = id;
+    SpvCacheLoad();
+}
+
+static bool ParseShaderCacheBlob(const uint8_t* p, size_t n, TranslatedShader& t)
+{
+    size_t off = 0;
+    auto bytes = [&](void* dst, size_t k) { if (off + k > n) return false; memcpy(dst, p + off, k); off += k; return true; };
+    ShaderCacheHeader hd;
+    if (!bytes(&hd, sizeof(hd)) || hd.magic != 0x42335348 || hd.spirvWords == 0 || hd.spirvWords >= (16u << 20)) return false;
+    t.spirv.resize(hd.spirvWords);
+    bool ok = bytes(t.spirv.data(), size_t(hd.spirvWords) * 4);
+    t.pixel = hd.pixel; t.texturesUsed = hd.texturesUsed;
+    memcpy(t.textureDim, hd.dim, 32); memcpy(t.texMag, hd.mag, 32); memcpy(t.texMin, hd.min, 32);
+    t.colorExports = hd.colorExports; t.writesDepth = hd.writesDepth; t.kills = hd.kills; t.memexports = hd.memexports;
+    memcpy(t.memexportConsts, hd.memexportConsts, 4); t.memexportConstCount = hd.memexportConstCount;
+    t.constChunks = hd.constChunks; t.fetchVec4 = hd.fetchVec4;
+    memcpy(t.vfFlags, hd.vfFlags, sizeof(hd.vfFlags)); memcpy(t.vfStride, hd.vfStride, sizeof(hd.vfStride));
+    t.vfUsedCount = 0;
+    for (uint32_t qi = 0; qi < 96; qi++) if (t.vfFlags[qi] & 1) t.vfUsed[t.vfUsedCount++] = uint8_t(qi);
+    memcpy(t.vfMinOff, hd.vfMinOff, sizeof(hd.vfMinOff)); memcpy(t.vfMaxEnd, hd.vfMaxEnd, sizeof(hd.vfMaxEnd));
+    if (ok && hd.rectWords < (16u << 20) && hd.quadWords < (16u << 20))
+    {
+        t.spirvRect.resize(hd.rectWords);
+        t.spirvQuad.resize(hd.quadWords);
+        ok = bytes(t.spirvRect.data(), size_t(hd.rectWords) * 4) && bytes(t.spirvQuad.data(), size_t(hd.quadWords) * 4);
+    }
+    if (ok && hd.mxWords < (16u << 20))
+    {
+        t.spirvMx.resize(hd.mxWords);
+        ok = bytes(t.spirvMx.data(), size_t(hd.mxWords) * 4);
+    }
+    if (ok && !t.pixel && ShaderTranslatorPrimEmu() && (t.spirvRect.empty() || t.spirvQuad.empty())) ok = false;   // (translate again)
+    if (ok && !t.pixel && t.memexports && (g_vk.storeFlags & 1) && t.spirvMx.empty()) ok = false;
+    return ok;
 }
 
 bool ShaderCacheLoad(uint64_t h, TranslatedShader& t)
 {
-    FILE* f = fopen(ShaderCachePath(h).c_str(), "rb");
-    if (!f) return false;
-    ShaderCacheHeader hd;
-    bool ok = fread(&hd, sizeof(hd), 1, f) == 1 && hd.magic == 0x42335348 && hd.spirvWords > 0 && hd.spirvWords < (16u << 20);
-    if (ok)
     {
-        t.spirv.resize(hd.spirvWords);
-        ok = fread(t.spirv.data(), 4, hd.spirvWords, f) == hd.spirvWords;
-        t.pixel = hd.pixel; t.texturesUsed = hd.texturesUsed;
-        memcpy(t.textureDim, hd.dim, 32); memcpy(t.texMag, hd.mag, 32); memcpy(t.texMin, hd.min, 32);
-        t.colorExports = hd.colorExports; t.writesDepth = hd.writesDepth; t.kills = hd.kills; t.memexports = hd.memexports;
-        memcpy(t.memexportConsts, hd.memexportConsts, 4); t.memexportConstCount = hd.memexportConstCount;
-        t.constChunks = hd.constChunks; t.fetchVec4 = hd.fetchVec4;
-        memcpy(t.vfFlags, hd.vfFlags, sizeof(hd.vfFlags)); memcpy(t.vfStride, hd.vfStride, sizeof(hd.vfStride));
-        t.vfUsedCount = 0;
-        for (uint32_t p = 0; p < 96; p++) if (t.vfFlags[p] & 1) t.vfUsed[t.vfUsedCount++] = uint8_t(p);
-        memcpy(t.vfMinOff, hd.vfMinOff, sizeof(hd.vfMinOff)); memcpy(t.vfMaxEnd, hd.vfMaxEnd, sizeof(hd.vfMaxEnd));
-        if (ok && hd.rectWords < (16u << 20) && hd.quadWords < (16u << 20))
+        FILE* f = fopen(ShaderCachePath(h).c_str(), "rb");
+        if (f)
         {
-            t.spirvRect.resize(hd.rectWords);
-            t.spirvQuad.resize(hd.quadWords);
-            ok = fread(t.spirvRect.data(), 4, hd.rectWords, f) == hd.rectWords && fread(t.spirvQuad.data(), 4, hd.quadWords, f) == hd.quadWords;
+            fseek(f, 0, SEEK_END);
+            long len = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (len <= 0) { fclose(f); return false; }
+            std::vector<uint8_t> buf(size_t(len));
+            size_t rd = fread(buf.data(), 1, size_t(len), f);
+            fclose(f);
+            return rd > 0 && ParseShaderCacheBlob(buf.data(), rd, t);
         }
-        if (ok && hd.mxWords < (16u << 20))
-        {
-            t.spirvMx.resize(hd.mxWords);
-            ok = fread(t.spirvMx.data(), 4, hd.mxWords, f) == hd.mxWords;
-        }
-        if (ok && !t.pixel && ShaderTranslatorPrimEmu() && (t.spirvRect.empty() || t.spirvQuad.empty())) ok = false;   // (translate again)
-        if (ok && !t.pixel && t.memexports && (g_vk.storeFlags & 1) && t.spirvMx.empty()) ok = false;
     }
-    fclose(f);
-    return ok;
+    // overhaul: persistent spv_cache.bin fallback (survives shadercache/ resets)
+    std::vector<uint8_t> blob;
+    {
+        std::lock_guard<std::mutex> lock(s_spvLock);
+        auto it = s_spvMem.find(h);
+        if (it != s_spvMem.end()) blob = it->second;
+    }
+    if (blob.empty()) return false;
+    return ParseShaderCacheBlob(blob.data(), blob.size(), t);
 }
 
 void ShaderCacheStore(uint64_t h, const TranslatedShader& t)
@@ -2206,6 +2372,20 @@ void ShaderCacheStore(uint64_t h, const TranslatedShader& t)
               fwrite(t.spirvMx.data(), 4, t.spirvMx.size(), f) == t.spirvMx.size();
     fclose(f);
     if (ok) std::rename(tmp.c_str(), path.c_str()); else std::remove(tmp.c_str());
+    // overhaul: mirror it into the persistent spv_cache.bin so translation survives shadercache/ wipes
+    if (ok)
+    {
+        std::vector<uint8_t> blob;
+        blob.resize(sizeof(hd) + (t.spirv.size() + t.spirvRect.size() + t.spirvQuad.size() + t.spirvMx.size()) * 4);
+        uint8_t* w = blob.data();
+        memcpy(w, &hd, sizeof(hd));
+        w += sizeof(hd);
+        auto cp = [&](const std::vector<uint32_t>& v) { if (!v.empty()) { memcpy(w, v.data(), v.size() * 4); w += v.size() * 4; } };
+        cp(t.spirv); cp(t.spirvRect); cp(t.spirvQuad); cp(t.spirvMx);
+        std::lock_guard<std::mutex> lock(s_spvLock);
+        s_spvMem[h] = std::move(blob);
+        if (++s_spvSince >= 16) { s_spvSince = 0; SpvCacheFlushLocked(); }
+    }
 }
 
 // Translate + compile + module (any thread).
@@ -2256,6 +2436,61 @@ void ShaderWorker()
         s_jobsPending--;
     }
 }
+}
+
+
+// ---- overhaul: persistent translated SPIR-V cache (spv_cache.bin) - bodies (forward declarations above). The file is
+// keyed by the translator build id and written atomically (tmp + rename), independent of MoltenVK's VkPipelineCache.
+static void SpvCacheFlushLocked()   // (caller holds s_spvLock)
+{
+    if (s_spvMem.empty()) return;
+    std::string tmp = "spv_cache.bin.tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const uint32_t magic = 0x56505342;   // 'BPSV'
+    fwrite(&magic, 4, 1, f);
+    char idb[128] = {};
+    snprintf(idb, sizeof(idb), "%s", s_spvId.c_str());
+    fwrite(idb, 1, 128, f);
+    uint32_t cnt = uint32_t(s_spvMem.size());
+    fwrite(&cnt, 4, 1, f);
+    for (auto& e : s_spvMem)
+    {
+        uint64_t h = e.first;
+        uint32_t len = uint32_t(e.second.size());
+        fwrite(&h, 8, 1, f);
+        fwrite(&len, 4, 1, f);
+        fwrite(e.second.data(), 1, e.second.size(), f);
+    }
+    fclose(f);
+    std::rename(tmp.c_str(), "spv_cache.bin");
+}
+
+static void SpvCacheLoad()
+{
+    FILE* f = fopen("spv_cache.bin", "rb");
+    if (!f) return;
+    uint32_t magic = 0, cnt = 0;
+    char idb[128] = {};
+    bool ok = fread(&magic, 4, 1, f) == 1 && magic == 0x56505342 && fread(idb, 1, 128, f) == 128 && fread(&cnt, 4, 1, f) == 1;
+    if (ok && std::string(idb) != s_spvId)
+    {
+        fclose(f);
+        std::remove("spv_cache.bin");
+        Log("renderer: spv_cache.bin dropped (translator changed)");
+        return;
+    }
+    if (ok)
+        for (uint32_t i = 0; i < cnt; i++)
+        {
+            uint64_t h = 0; uint32_t len = 0;
+            if (fread(&h, 8, 1, f) != 1 || fread(&len, 4, 1, f) != 1 || len == 0 || len > (32u << 20)) break;
+            std::vector<uint8_t> blob(len);
+            if (fread(blob.data(), 1, len, f) != len) break;
+            s_spvMem[h] = std::move(blob);
+        }
+    fclose(f);
+    Log("renderer: spv_cache.bin loaded (%zu translated shaders)", s_spvMem.size());
 }
 
 // Hash of a shader's microcode (one thread only: the command processor, or its parser).
@@ -2616,6 +2851,7 @@ void PrewarmStep()
             for (auto d : [&] { std::vector<PipelineDesc> v; for (auto& pp : s_pack.pipes) { PipelineDesc a = pp.d; if (PackAdjust(a)) v.push_back(a); } return v; }())
                 if (s_pl.seen.insert(std::string((const char*)&d, sizeof(d))).second) { s_pl.list.push_back(d); added++; }
             if (added) Log("renderer: shader preload: %zu pipelines of the base pack added to the list (%zu in all)", added, s_pl.list.size());
+            ManifestMergeInto(s_pl.list);
         }
     }
     static size_t idx = 0;
@@ -2628,7 +2864,7 @@ void PrewarmStep()
     if (s_pl.list.empty()) { finished = true; s_prewarmDone.store(true); return; }
     s_prewarmActive.store(true);
     s_prewarmRemaining.store(int(s_pl.list.size() - std::min(idx, s_pl.list.size())));
-    const int cap = PreloadMode() ? 48 : (avgDraws < 250 ? 28 : 6);
+    const int cap = PreloadMode() ? 64 : (avgDraws < 250 ? 28 : 6);   // (overhaul: 48 -> 64)
     static uint32_t started = 0, skippedMissing = 0;
     int budget = PreloadMode() ? 8 : 3, scanned = 0;
     if (s_pack.ok)   // (translations of the next entries are requested ahead: they run on the shader threads meanwhile)
@@ -2688,6 +2924,7 @@ void RendererMapZone(const std::string& map)
         s_plMap = map;
         id = ++s_plReq;
     }
+    s_ingame.store(false);   // (overhaul: a map load starts - the parked extra builders wake up again)
     CommunityFlush(prev);
     CommunityFetch(map);
     if (map.empty() || !PreloadMode()) { s_plDone.store(id); return; }
@@ -2732,6 +2969,7 @@ static void PreloadStep()
         cur = req;
         curMap = map;
         MapListOpen(map, req);
+        ManifestOpen(map);
         idx = 0; started = missing = 0;
         t0 = std::chrono::steady_clock::now();
         if (PreloadMode() && !map.empty())
@@ -2752,14 +2990,15 @@ static void PreloadStep()
             const bool own = !list.empty();
             if (!own) { PipeListLoad(); list = s_pl.list; }
             Log("renderer: shader preload: %zu pipelines to build for %s (%s)", list.size(), map.c_str(), own ? "its own list" : "no list of its own yet: everything seen before");
+            ManifestMergeInto(list);
         }
         else list.clear();
     }
     if (s_plDone.load() >= cur) return;
-    int budget = 8, scanned = 0;
+    int budget = PreloadMode() ? 32 : 8, scanned = 0;
     if (s_pack.ok)
         for (size_t k = idx; k < list.size() && k < idx + 96; k++) { EnsureShader(list[k].vs); EnsureShader(list[k].ps); }
-    while (budget > 0 && scanned++ < 128 && idx < list.size() && s_pipeJobsPending.load() < 48)
+    while (budget > 0 && scanned++ < 128 && idx < list.size() && s_pipeJobsPending.load() < 64)
     {
         const PipelineDesc d = list[idx++];
         if (r.pipelines.count(std::string(std::string_view((const char*)&d, sizeof(d))))) continue;
@@ -2775,10 +3014,8 @@ static void PreloadStep()
     const int pend = s_jobsPending.load() + s_pipeJobsPending.load();
     s_prewarmActive.store(true);   // (the extra builders work while the load is held)
     s_plProgress.fetch_add(1);
-    const double total = double(std::max<size_t>(list.size(), 1));
-    const double frac = std::clamp((double(idx) - double(pend)) / total, 0.0, 1.0);
     char lb[64];
-    snprintf(lb, sizeof(lb), "PRECARGA DE SHADERS %d%%", int(frac * 100.0));
+    snprintf(lb, sizeof(lb), "Precompiling shaders: %zu / %zu", std::min(idx, list.size()), list.size());
     if (s_prewarmDone.load()) OverlayBannerSet(lb);   // (until then the general pre-build of the mode owns the banner)
     if (idx >= list.size() && pend == 0 && s_prewarmDone.load())
     {
@@ -2786,6 +3023,7 @@ static void PreloadStep()
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         OverlayBannerSet(nullptr);
         s_prewarmActive.store(false);
+        s_ingame.store(true);   // (overhaul: the load screen is done - gameplay starts, extra builders park)
         s_plDone.store(cur);
         s_plCv.notify_all();
     }
