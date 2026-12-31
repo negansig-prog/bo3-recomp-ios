@@ -2944,12 +2944,107 @@ void RendererMapZone(const std::string& map)
     OverlayBannerSet(nullptr);
 }
 
+// overhaul2: seed r.shaders from spv_cache.bin. The main preload pass could only build pipelines for shaders whose Xbox 360
+// microcode had already been streamed from .ff into r.shaders (or whose SPIR-V the translator cache still held); with a cold or
+// reset cache every one of zm_zod's 481 pipelines was silently skipped and compiled lazily in the spawn room (overhaul1 log:
+// "481 pipelines to build ... 0 pipelines built"). Seeding makes every spv_cache.bin shader ready from the first PreloadStep
+// frame so the loading screen builds its pipelines straight from the cached SPIR-V - a few per frame so a big cache never
+// stalls the load.
+static void SpvSeedShaders()
+{
+    static bool started = false;
+    static std::vector<uint64_t> pending;
+    static size_t pos = 0;
+    static bool reported = false;
+    if (!started)
+    {
+        started = true;
+        if (!g_vk.device || s_spvMem.empty()) return;
+        pending.reserve(s_spvMem.size());
+        for (auto& kv : s_spvMem) pending.push_back(kv.first);
+        Log("renderer: spv seed: %zu cached shaders will be registered in r.shaders from spv_cache.bin", pending.size());
+    }
+    size_t n = 0;
+    while (pos < pending.size() && n < 48)
+    {
+        const uint64_t h = pending[pos++];
+        if (r.shaders.count(h)) continue;
+        TranslatedShader t;
+        if (!ShaderCacheLoad(h, t) || t.spirv.empty()) continue;
+        ShaderEntry* e = r.shaders.emplace(h, std::make_unique<ShaderEntry>()).first->second.get();
+        e->t = std::move(t);
+        e->module = MakeModule(e->t.spirv);
+        if (!e->t.spirvRect.empty()) e->rectModule = MakeModule(e->t.spirvRect);
+        if (!e->t.spirvQuad.empty()) e->quadModule = MakeModule(e->t.spirvQuad);
+        if (!e->t.spirvMx.empty()) e->mxModule = MakeModule(e->t.spirvMx);
+        e->state.store(1, std::memory_order_release);
+        n++;
+    }
+    if (pos >= pending.size() && !reported)
+    {
+        reported = true;
+        Log("renderer: spv seed done: %zu shaders ready in r.shaders", pending.size());
+    }
+}
+
+// overhaul2: the mop-up phase. After the main preload pass has built everything it could, the load gate opens and the loading
+// movie plays - but the map's microcode keeps streaming from .ff for seconds more, and shaders that arrive late would once
+// again compile lazily in the spawn room. PreloadMopStep re-scans the map's list every 15 frames while the movie plays and
+// builds anything that became buildable since (late microcode, finished translations, manifest entries recorded during the
+// load). s_ingame (gameplay start, extra builders park, the draw-time memexport wait goes non-blocking) is set only when the
+// mop-up goes quiet for 10 s or hits its 90 s cap.
+static struct PreloadMop
+{
+    uint32_t req = 0;
+    bool active = false;
+    std::chrono::steady_clock::time_point deadline;
+    std::chrono::steady_clock::time_point lastProgress;
+    uint64_t sig = ~0ull;
+    uint32_t built = 0;
+    int frames = 0;
+} s_mop;
+
+static void PreloadMopStep(const std::string& map, std::vector<PipelineDesc>& list)
+{
+    if (++s_mop.frames % 15) return;
+    const auto now = std::chrono::steady_clock::now();
+    static auto lastMerge = std::chrono::steady_clock::now();
+    if (now - lastMerge > std::chrono::seconds(10)) { lastMerge = now; ManifestMergeInto(list); }
+    uint32_t built = 0;
+    int budget = 16, scanned = 0;
+    for (size_t i = 0; i < list.size() && budget > 0 && scanned++ < 1024; i++)
+    {
+        const PipelineDesc& d = list[i];
+        if (r.pipelines.count(std::string(std::string_view((const char*)&d, sizeof(d))))) continue;
+        const int sv = EnsureShader(d.vs), sp = EnsureShader(d.ps);
+        if (sv == 2 || sp == 2) continue;
+        if (sv != 1 || sp != 1) continue;
+        if (r.shaders[d.vs]->t.memexports) MxPipelineKick(*r.shaders[d.vs]);
+        GetPipeline(d);
+        built++;
+        s_mop.built++;
+        budget--;
+    }
+    const uint64_t sig = uint64_t(list.size()) * 0x9E3779B97F4A7C15ull ^ uint64_t(s_mop.built) * 0xC2B2AE3D27D4EB4Full
+                       ^ uint64_t(s_jobsPending.load() + s_pipeJobsPending.load()) * 0x165667B19E3779F9ull;
+    if (sig != s_mop.sig || built) { s_mop.sig = sig; s_mop.lastProgress = now; }
+    if (now - s_mop.lastProgress > std::chrono::seconds(10) || now > s_mop.deadline || s_mop.frames > 10800)
+    {
+        s_mop.active = false;
+        s_prewarmActive.store(false);
+        s_ingame.store(true);
+        Log("renderer: shader mop-up for %s done: %u late pipelines built after the load gate opened (%.1f s), gameplay starts",
+            map.c_str(), s_mop.built, std::chrono::duration<double>(now - s_mop.deadline + std::chrono::seconds(90)).count());
+    }
+}
+
 // Command processor thread, once per frame: switches the per-map list when a new map was named and, with the preload on, builds the
 // map's pipelines (its list; the list of everything seen before when the map has none yet) a few per frame; the load is released
 // when they are all built.
 static void PreloadStep()
 {
     if (!ListRecording() || !r.ready) return;
+    SpvSeedShaders();
     static uint32_t cur = 0;
     static size_t idx = 0;
     static std::vector<PipelineDesc> list;
@@ -2972,6 +3067,7 @@ static void PreloadStep()
         MapListOpen(map, req);
         ManifestOpen(map);
         idx = 0; started = missing = 0;
+        s_mop.active = false; s_mop.req = 0; s_mop.built = 0; s_mop.sig = ~0ull; s_mop.frames = 0;
         t0 = std::chrono::steady_clock::now();
         if (PreloadMode() && !map.empty())
         {
@@ -2995,7 +3091,11 @@ static void PreloadStep()
         }
         else list.clear();
     }
-    if (s_plDone.load() >= cur) return;
+    if (s_plDone.load() >= cur)
+    {
+        if (s_mop.active && s_mop.req == cur) PreloadMopStep(curMap, list);   // (overhaul2: the load gate is open; keep building what streams in late)
+        return;
+    }
     int budget = PreloadMode() ? 32 : 8, scanned = 0;
     if (s_pack.ok)
         for (size_t k = idx; k < list.size() && k < idx + 96; k++) { EnsureShader(list[k].vs); EnsureShader(list[k].ps); }
@@ -3023,10 +3123,17 @@ static void PreloadStep()
         Log("renderer: shader preload of %s done: %u pipelines built (%u skipped: shader not in the cache), %.1f s", curMap.c_str(), started, missing,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         OverlayBannerSet(nullptr);
-        s_prewarmActive.store(false);
-        s_ingame.store(true);   // (overhaul: the load screen is done - gameplay starts, extra builders park)
         s_plDone.store(cur);
         s_plCv.notify_all();
+        // overhaul2: the load gate opens here - but the session does NOT end: the mop-up keeps building late-streamed
+        // shaders while the loading movie plays, and s_ingame (gameplay start, extra builders park) waits for it.
+        s_mop.req = cur;
+        s_mop.active = true;
+        s_mop.built = 0;
+        s_mop.sig = ~0ull;
+        s_mop.frames = 0;
+        s_mop.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+        s_mop.lastProgress = std::chrono::steady_clock::now();
     }
 }
 
@@ -3310,6 +3417,18 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
         if (!(bottom > 0.0f)) bottom = 1.0f;
         needRows = uint32_t(R((std::min(bottom, float(kRtHeight)) + 1.0f) * ssy));
     }
+    // overhaul2: Cool Mode shadow-cascade cull moved ahead of ALL per-draw work. The fps9 cull below already dropped
+    // these draws, but only after the render targets had been looked up / grown (GetRT), the pipeline resolved and the
+    // full pass state evaluated - at 6,000+ draws/frame that front work was most of the 8-15 ms cp_record_ms even for
+    // the ~1,200 culled cascade draws. colorMask == 0 + depth enabled + surface pitch/rows <= 512 is exactly the
+    // 192x192 / 256x256 cascade set; the main scene (colour targets) and full-screen depth passes never match. Strictly
+    // narrower than the cull it precedes, so nothing the fps9 telemetry proved safe is lost.
+    if (VideoOptionsCool() && colorMask == 0 && (depthCtl.z_enable || depthCtl.stencil_enable) &&
+        pitch <= 512u && needRows <= 512u && !getenv("BO3_NO_COOLCULL_EARLY"))
+    {
+        r.skip[12]++;
+        return;
+    }
     PipelineDesc pd;
     memset(&pd, 0, sizeof(pd));   // compared bytewise (padding included)
     pd.vs = r.curVS;
@@ -3485,7 +3604,33 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     // Textures first: binding them may need layout transitions, which cannot happen inside
     // a rendering pass.
     if (TimingMode() >= 2 && !r.inPass) TimingMarkRaw("between passes: before texture setup");
-    VkDescriptorSet set1 = TextureCacheBuildSet(cmd, f.descPool, vs->t, ps->t, [] { EndPass(3); });
+    // overhaul2: consecutive draws with the same shader pair AND the same texture fetch registers reuse the descriptor
+    // set built for the previous draw: TextureCacheBuildSet's per-draw 32-slot scan + hashing was a large share of
+    // cp_record_ms on 6,000+ draw frames (the 6,521 descriptor updates/frame). The skip needs the render-pass state and
+    // the command buffer to be unchanged (a pass end or a compute dispatch between two draws can invalidate the layout
+    // transitions the previous set relies on), and g_frameLog always rebuilds.
+    VkDescriptorSet set1;
+    {
+        static uint64_t s_texSig = ~0ull;
+        static VkDescriptorSet s_texSigSet = VK_NULL_HANDLE;
+        static VkCommandBuffer s_texSigCmd = VK_NULL_HANDLE;
+        static bool s_texSigInPass = false;
+        uint64_t sig = 1469598103934665603ull;
+        const uint32_t usedT = vs->t.texturesUsed | ps->t.texturesUsed;
+        for (int t = 0; t < 32; t++)
+            if (usedT & (1u << t))
+                for (int w = 0; w < 6; w++)
+                    sig = (sig ^ (uint64_t(GpuReg(0x4800 + t * 6 + w)) + 0x9E3779B97F4A7C15ull * (t * 6 + w))) * 1099511628211ull;
+        sig = (sig ^ uint64_t(uintptr_t(&vs->t))) * 1099511628211ull;
+        sig = (sig ^ uint64_t(uintptr_t(&ps->t))) * 1099511628211ull;
+        if (s_texSigCmd == cmd && !g_computeDispatched && !g_frameLog && sig == s_texSig && r.inPass == s_texSigInPass)
+            set1 = s_texSigSet;
+        else
+        {
+            set1 = TextureCacheBuildSet(cmd, f.descPool, vs->t, ps->t, [] { EndPass(3); });
+            if (set1) { s_texSig = sig; s_texSigSet = set1; s_texSigCmd = cmd; s_texSigInPass = r.inPass; }
+        }
+    }
     if (TimingMode() >= 2 && !r.inPass) TimingMarkRaw("texture setup (uploads, untiling, transitions)");
     if (!set1) { r.skip[7]++; return; }
 

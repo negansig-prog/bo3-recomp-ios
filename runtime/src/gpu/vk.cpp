@@ -395,38 +395,42 @@ void VkSavePipelineCache()
 {
     if (!g_vk.pipelineCache) return;
     static std::mutex lock;
-    std::lock_guard guard(lock);
+    std::lock_guard guard(lock);   // (the pipeline creation lock: no pipeline may finish between the size query and the write)
     static size_t lastSize = 0;
-    // fps9: probe the size, then write into cacheSize + 512 KiB, retrying up to 3 times on
-    // VK_INCOMPLETE. Background compilation can still grow the cache between the probe and the
-    // write - the old fixed 32 MiB buffer hit that and MoltenVK logged "Error writing pipeline
-    // cache data: Failed to write 4 bytes to output stream! Wrote 0" while nothing reached disk.
-    // On VK_INCOMPLETE the call sets `got` to the size actually needed, so the loop re-runs with a
-    // buffer sized from that plus 512 KiB of headroom. The null-buffer probe returns 0 on MoltenVK
-    // (unreliable) - then the proven fixed 32 MiB buffer is used as the starting size.
-    size_t need = 0;
-    vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &need, nullptr);
-    size_t cap = need > (1u << 20) ? need + 512u * 1024u : 32u * 1024u * 1024u;
-    std::vector<char> blob(cap);
+    // overhaul2: query the exact size under the lock and write into it with 256 KiB of headroom. MoltenVK's null-buffer
+    // probe is unreliable (it answers 0), so an under-sized probe falls back to the proven 32 MiB start and the loop
+    // escalates on VK_INCOMPLETE - MoltenVK 1.4 reports the size it needed while logging "Error writing pipeline cache
+    // data: Failed to write 4 bytes to output stream! Wrote 0", which is not a failure when bytes were written. The old
+    // fixed-buffer loop could leave a truncated blob on disk; this writes exactly `got` bytes atomically (.tmp + rename)
+    // and only calls the save failed when nothing at all was written.
+    size_t sz = 0;
+    vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &sz, nullptr);
+    size_t cap = sz > 0 ? sz + 262144 : (32u * 1024u * 1024u);
     size_t got = 0;
-    VkResult r2 = VK_INCOMPLETE;
-    for (int attempt = 0; attempt < 3; attempt++)
+    std::vector<char> blob;
+    VkResult r2 = VK_ERROR_UNKNOWN;
+    for (int attempt = 0; attempt < 4; attempt++)
     {
-        got = blob.size();
+        blob.assign(cap, 0);
+        got = cap;
         r2 = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &got, blob.data());
-        if (r2 == VK_INCOMPLETE && got > blob.size())
-            blob.resize(std::min<size_t>(got + 512u * 1024u, 128u * 1024u * 1024u));   // grew mid-call: retry larger
-        else
-            break;
+        if (r2 == VK_SUCCESS) break;
+        if (r2 != VK_INCOMPLETE || got == 0) { LogWarn("vk: pipeline cache data failed (0x%X)", int(r2)); return; }
+        if (got >= cap) { cap = std::min<size_t>(got * 2 + 262144, 512u * 1024u * 1024u); continue; }   // grew mid-call: retry larger
+        break;   // wrote less than the buffer: `got` is the exact size
     }
-    if (r2 != VK_SUCCESS && r2 != VK_INCOMPLETE) { LogWarn("vk: pipeline cache data failed (0x%X)", int(r2)); return; }
     if (got == 0 || got == lastSize) return;
     mkdir("shadercache", 0755);
     if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
     {
         bool ok = fwrite(blob.data(), 1, got, f) == got;
         fclose(f);
-        if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0) { lastSize = got; CuratedUploadMaybe(); }
+        if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0)
+        {
+            lastSize = got;
+            Log("vk: pipeline cache saved (%zu KiB%s)", got / 1024, r2 == VK_INCOMPLETE ? ", partial - the driver hit its limit" : "");
+            CuratedUploadMaybe();
+        }
     }
 }
 
@@ -1561,9 +1565,16 @@ void VkInit()
         // long enough for the system to kill the app at launch. The blob is dropped when the configuration changed
         // since it was written, or when the last start died while reading it.
         {
-            std::string key;
-            for (const char* v : { "MVK_CONFIG_FAST_MATH_ENABLED", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "BO3_NO_ARG_BUFFERS" })
-                key += std::string(v) + "=" + (getenv(v) ? getenv(v) : "") + ";";
+            // overhaul2: sign the blob with the settings the app ACTUALLY applies - VK_EXT_layer_settings in
+            // VkCreateInstance forces argument buffers on and synchronous queue submits off, and fast math follows
+            // BO3_FASTMATH (the MVK_CONFIG_* environment variables the old key read are never set: "the environment
+            // variables had no effect"). The old key therefore differed from what earlier builds wrote and
+            // pipelines.bin was dropped at EVERY start ("vk: pipeline cache dropped (MoltenVK configuration
+            // changed)" -> "0 KiB loaded"). The "ovh2" tag invalidates pre-overhaul2 blobs once on purpose; after
+            // that the signature is stable across boots and the cache survives.
+            const char* fmEnv2 = getenv("BO3_FASTMATH");
+            std::string key = std::string("ovh2;argb=1;sync=0;fast=") + (fmEnv2 && atoi(fmEnv2) ? "1" : "0")
+                            + std::string(";noargb=") + (getenv("BO3_NO_ARG_BUFFERS") ? "1" : "0") + ";";
             std::string old;
             if (FILE* kf = fopen("shadercache/pipelines.cfg", "r")) { char b[512] = {}; if (fgets(b, sizeof(b), kf)) old = b; fclose(kf); }
             bool died = access("shadercache/pipelines.loading", F_OK) == 0;
