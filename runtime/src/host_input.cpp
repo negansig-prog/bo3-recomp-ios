@@ -606,12 +606,18 @@ void DvarSet(double t)
     static const char* e = getenv("BO3_DVAR_SET");
     if (!e && !g_lodTouched.load() && !VideoOptionsCool()) return;   // (nothing asked: the game's own value stays)
     static const double after = getenv("BO3_DVAR_SET_AFTER") ? atof(getenv("BO3_DVAR_SET_AFTER")) : 20.0;
+    // fps8: the apply period is 2 s while cool mode is on (late-registered map dvars - sm_enable, fx_enable,
+    // r_portalMinClipArea, r_drawDecals, r_drawWater, r_specular, r_fog, r_dof_enable - only exist once zm_zod
+    // has loaded, and every map load resets r_lodScaleRigid / r_lodBiasRigid / r_lodScaleSkinned /
+    // r_lodBiasSkinned; re-asserting every ~2 s keeps them enforced), and 1 s otherwise (the A/B mode keeps its
+    // 0.25 s cadence). The +0x18 copy is only written when it differs, so an idle re-apply costs no guest writes.
+    static const double period = getenv("BO3_DVAR_SET_AB") ? 0.25 : (VideoOptionsCool() ? 2.0 : 1.0);
     static double next = 0;
-    struct Item { uint32_t hash, addr; float value; bool lod = false; };
+    struct Item { uint32_t hash, addr; float value; bool lod = false; int logged = 0; };   // logged: 0 = never, 1 = logged as found, 2 = logged as NOT found
     static std::vector<Item> items;
     static bool parsed = false, found = false;
     if (t < after || t < next) return;
-    next = t + (getenv("BO3_DVAR_SET_AB") ? 0.25 : 1.0);
+    next = t + period;
     if (!parsed)
     {
         parsed = true;
@@ -677,14 +683,37 @@ void DvarSet(double t)
             if (GuestRead32(a) == 0x31DCBADD && GuestRead32(a + 4) == 0x200 && GuestRead32(a + 8) != 0) { fov = a; break; }
         if (!fov) return;
         for (auto& it : items)
+        {
+            if (it.addr) continue;   // fps8: already-found dvars are not rescanned - only the late-registered
+                                     // ones (map dvars that appear after zm_zod loads) get the second pass
             for (int i = -3000; i <= 3000 && !it.addr; i++)
             {
                 uint32_t a = fov + i * 0x50;
                 if (a >= 0x83000000 && a <= 0x84A00000 && GuestRead32(a) == it.hash && (GuestRead32(a + 4) & 0xF00) == 0x200) it.addr = a;
             }
-        for (auto& it : items) Log("dvar set: %08X (%s) %s (%g, default %g)", it.hash, DvarNameFor(it.hash) ? DvarNameFor(it.hash) : "?", it.addr ? "found" : "NOT found", it.lod ? g_lodScale.load() : it.value, it.addr ? ReadF(it.addr + 8) : 0.0f);
+        }
+        // fps8: only log what changed since the last pass - the initial boot logs every entry, later re-scans
+        // log just the newly found ones, so a 2 s cool-mode re-apply never spams bo3.log
+        for (auto& it : items)
+        {
+            if (it.addr && it.logged == 0)
+            {
+                it.logged = 1;
+                Log("dvar set: %08X (%s) %s (%g, default %g)", it.hash, DvarNameFor(it.hash) ? DvarNameFor(it.hash) : "?", "found", it.lod ? g_lodScale.load() : it.value, ReadF(it.addr + 8));
+            }
+            else if (!it.addr && it.logged == 0)
+            {
+                it.logged = 2;
+                Log("dvar set: %08X (%s) %s", it.hash, DvarNameFor(it.hash) ? DvarNameFor(it.hash) : "?", "NOT found");
+            }
+        }
         found = true;
     }
+    // fps8: the scan/re-log pass re-runs while any item is still unlogged - late-registered map dvars
+    // (sm_enable, fx_enable, r_portalMinClipArea, r_drawDecals, r_drawWater, r_specular, r_fog,
+    // r_dof_enable - they only exist once zm_zod loads) get found by the 2 s passes and logged once each.
+    for (const auto& it0 : items)
+        if (!it0.addr && it0.logged != 2) { found = false; break; }
     // BO3_AB_TOGGLE (A/B inside one run, tools/ab_report.py): the values apply only in the [B] periods, the defaults in [A]
     static const bool ab = getenv("BO3_AB_TOGGLE") != nullptr;
     // BO3_DVAR_SET_AB=<seconds>: the values alternate with the defaults every that many seconds (logged as "dvar set: state B/A")

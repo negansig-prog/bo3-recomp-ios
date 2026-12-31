@@ -470,7 +470,10 @@ void ThreadPlace(const char* name)
     // fps7: 3_Server and the JQ Worker sim threads were the other 15-30 ms/frame guest_cpu_wait spenders on the
     // A18/A19 - they join the user-interactive class so the scheduler keeps them off the efficiency cores while
     // a frame is hot. BO3_BIG_THREADS still overrides the whole list.
-    static const char* big = getenv("BO3_BIG_THREADS") ? getenv("BO3_BIG_THREADS") : "Main,2_Backend,gpu-cp,3_Server,JQ Worker";
+    // fps8: 2_Backend (the guest GPU command processor - it records the draws the Main thread submits) and Stream
+    // (asset streaming; stalls it starve the renderer of geometry) join the same class: both showed up as E-core
+    // schedulers in the fps7 thread log while a frame was hot.
+    static const char* big = getenv("BO3_BIG_THREADS") ? getenv("BO3_BIG_THREADS") : "Main,2_Backend,gpu-cp,3_Server,JQ Worker,Stream";
     static const char* little = getenv("BO3_LITTLE_THREADS");
     if (off || !name) return;
     auto listed = [&](const char* list) {
