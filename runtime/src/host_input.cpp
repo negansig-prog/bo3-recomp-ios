@@ -633,10 +633,14 @@ void DvarSet(double t)
                 // are VERIFIED active in bo3_zm (bo3.log / dvar_log.txt); the rest are the FNV-1a hashes of BO3's
                 // skinned / culling / FX dvars - any that exist in the pool get simplified, the rest log "NOT found".
                 // Values are kept at +8 / +0x18 every second, so they survive map loads. Int dvars get 0.0f = int 0.
-                items.push_back({ 0xCA687E5Cu, 0, 8.0f });   // r_lodScaleRigid (verified): static models drop detail much sooner
-                items.push_back({ 0x7C6FEEA1u, 0, 4.0f });   // r_lodBiasRigid (verified)
-                items.push_back({ 0xFA9C54E1u, 0, 8.0f });   // r_lodScaleSkinned
-                items.push_back({ 0xA9507E8Cu, 0, 4.0f });   // r_lodBiasSkinned
+                // fps9 (telemetry): of all of these, only the four r_lod* entries exist in BO3's 942-dvar pool
+                // (sm_enable / fx_enable / ... are stripped or renamed in the retail XEX and log "NOT found"),
+                // so the confirmed LOD dvars get pushed harder: scale 8 -> 16, bias 4 -> 8. zm_zod still hits
+                // 4,000-6,843 draws / 0.7-1.55M vertices per frame; the lower the LOD, the fewer of those.
+                items.push_back({ 0xCA687E5Cu, 0, 16.0f });   // r_lodScaleRigid (verified): static models drop detail very soon
+                items.push_back({ 0x7C6FEEA1u, 0, 8.0f });   // r_lodBiasRigid (verified)
+                items.push_back({ 0xFA9C54E1u, 0, 16.0f });   // r_lodScaleSkinned
+                items.push_back({ 0xA9507E8Cu, 0, 8.0f });   // r_lodBiasSkinned
                 items.push_back({ 0xFC5F173Du, 0, 4096.0f });   // r_portalMinClipArea: small portals stop rendering
                 items.push_back({ 0x43AE6A0Du, 0, 0.0f });   // fx_enable: effects off
                 items.push_back({ 0xEAB888DAu, 0, 0.0f });   // r_drawDecals

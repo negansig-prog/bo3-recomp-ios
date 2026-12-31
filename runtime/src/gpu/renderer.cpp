@@ -3078,6 +3078,11 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     pd.gs = gs;
     pd.topologyClass = topo;
     HostRT* colors[4] = {};
+    // fps9: are ALL bound colour targets small guest-format-7 render targets (the bloom
+    // downsample / blur chain in the telemetry: format == 7, <= 320 px wide)? The main scene
+    // and the final HDR->LDR tonemap never match (bigger pitch / other format), so they stay.
+    int rtBound = 0;
+    bool rtAll7Small = false;
     if (mode == xenos::EdramMode::kColorDepth)
         for (uint32_t i = 0; i < 4; i++)
         {
@@ -3090,6 +3095,8 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
             pd.blend[i] = GpuReg(kBlendRegs[i]);
             pd.writeMask[i] = m;
             pd.colorCount = i + 1;
+            if (!rtBound++) rtAll7Small = true;
+            if (!(uint32_t(ci.color_format) == 7 && pitch <= 320u && needRows <= 320u)) rtAll7Small = false;
         }
     HostRT* depth = nullptr;
     if (depthCtl.z_enable || depthCtl.stencil_enable)
@@ -3137,6 +3144,24 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     {
         static std::set<std::pair<uint32_t, uint32_t>> seen;
         if (seen.insert({ depth->pitch, depth->height }).second) Log("depth-only draw target: pitch %u height %u format %u", depth->pitch, depth->height, depth->format);
+    }
+    // fps9 (telemetry from fps8): in Cool Mode the shadow-cascade draws and the small bloom
+    // post chain go entirely - zm_zod still hits 28-46 passes / 120-158 barriers per frame
+    // (gpu_exec 19-27 ms). Depth-only square targets <= 512x512 are the 192x192 / 256x256
+    // cascades; format-7 colour targets <= 320 px are the bloom downsample / blur passes.
+    // The main scene (depth-bound, full pitch) and the final HDR->LDR tonemap (full-res LDR
+    // target, format != 7) never match either test, so 3D visuals stay completely intact.
+    if (VideoOptionsCool() && !pd.discard)
+    {
+        if (!pd.colorCount && depth && depth->pitch <= 512u && depth->height <= 512u)
+        { r.skip[12]++; return; }
+        if (pd.colorCount && !depth && rtAll7Small && rtBound)
+        {
+            r.skip[12]++;
+            static int logged7 = 0;
+            if (logged7++ < 3) Log("renderer: fps9 cool mode: bloom post pass skipped (fmt7 RT %ux%u)", pitch, needRows);
+            return;
+        }
     }
     // Shadows "off" (option value 2): their draws are not issued - about 12 of the 40 passes of a frame and the vertices of every caster again
     static const bool envSkipShadow = getenv("BO3_SKIP_SHADOW_DRAWS") != nullptr;
