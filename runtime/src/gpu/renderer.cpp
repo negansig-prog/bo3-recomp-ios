@@ -2436,8 +2436,6 @@ void ShaderWorker()
         s_jobsPending--;
     }
 }
-}
-
 
 // ---- overhaul: persistent translated SPIR-V cache (spv_cache.bin) - bodies (forward declarations above). The file is
 // keyed by the translator build id and written atomically (tmp + rename), independent of MoltenVK's VkPipelineCache.
@@ -2492,6 +2490,9 @@ static void SpvCacheLoad()
     fclose(f);
     Log("renderer: spv_cache.bin loaded (%zu translated shaders)", s_spvMem.size());
 }
+}
+
+
 
 // Hash of a shader's microcode (one thread only: the command processor, or its parser).
 // D3D reloads the microcode for almost every draw: the hash of a shader in physical memory
