@@ -2333,7 +2333,7 @@ bool ShaderCacheLoad(uint64_t h, TranslatedShader& t)
             long len = ftell(f);
             fseek(f, 0, SEEK_SET);
             if (len <= 0) { fclose(f); return false; }
-            std::vector<uint8_t> buf(size_t(len));
+            std::vector<uint8_t> buf{ size_t(len) };
             size_t rd = fread(buf.data(), 1, size_t(len), f);
             fclose(f);
             return rd > 0 && ParseShaderCacheBlob(buf.data(), rd, t);
