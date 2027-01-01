@@ -841,7 +841,7 @@ static int BuildThreadCount(int normal)
 {
     unsigned c = std::thread::hardware_concurrency();
 #ifdef __APPLE__
-    return std::min(normal, 3);   // (3 builders at default / user-initiated QoS: 2 left most pipelines 5-9 s late in the iPhone log; the game's threads are user-interactive)
+    return std::min(normal, 4);   // native720p-v1 (Pillar 3.2): 4 builders - overhaul4's 3 (+2 extras) left 12 late pipelines at 2.1-6.6 s each while ~200% of the A20 Pro sat idle; the Metal compiler service owns the heavy lifting, these threads feed it 4-way
 #endif
     return c && c <= 2 ? 1 : normal;
 }
@@ -901,11 +901,13 @@ void PipelineWorker(bool extra = false)
             s_pipeJobs.pop_back();
         }
 #ifdef __APPLE__
-        // a long queue (cold cache): default QoS so the missing geometry shows up soon; a short one (warm cache, only
-        // the odd new pipeline): utility, which keeps the Metal compiler on the efficiency cores and the game's frame rate up
-        // (iPhone logs: at utility QoS single pipelines took 5-9 s each - the Metal compiler service works at the caller's QoS - and draws stayed missing
-        // all that time; the game's own threads are user-interactive, so they still win the cores)
-        pthread_set_qos_class_self_np(s_pipeJobsPending.load() > 24 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT, 0);
+        // native720p-v1 (Pillar 3.2): USER_INITIATED while loading / prewarming (or a long queue = cold cache,
+        // where missing geometry matters), stepping down to UTILITY once gameplay starts - the Metal compiler
+        // service then runs on the efficiency cores and the frame keeps every P-core. (iPhone logs: at utility
+        // QoS single pipelines took 5-9 s each - the Metal compiler service works at the caller's QoS - which is
+        // why loading stays USER_INITIATED; the manifest prewarm now covers 100% of pipelines, so mid-game
+        // compiles are the odd case - and 4 workers feed the compiler instead of 3.)
+        pthread_set_qos_class_self_np(s_prewarmActive.load() || !GameplayTime() || s_pipeJobsPending.load() > 24 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
 #endif
         ApplyBuildPriority();
         job();
@@ -1296,7 +1298,7 @@ VkPipeline GetPipeline(const PipelineDesc& d)
         {
             static HostOnceFlag started;
             HostCallOnce(started, [] {
-                for (int i = 0, n = BuildThreadCount(3); i < n; i++) std::thread([] { PipelineWorker(false); }).detach();
+                for (int i = 0, n = BuildThreadCount(4); i < n; i++) std::thread([] { PipelineWorker(false); }).detach();   // native720p-v1 (Pillar 3.2): 4 pipeline builders
                 if (ListRecording())
                 {
                     // the preload runs while nothing else needs the cores (menu / loading screen): more builders for it (not on Apple: the
@@ -4059,6 +4061,32 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     static VkCommandBuffer lastCmd = VK_NULL_HANDLE;
     static const bool noDynCache = getenv("BO3_NO_DYNCACHE") != nullptr;   // diagnostics
     if (lastCmd != cmd || noDynCache || g_computeDispatched) { memset(&last, 0xFF, sizeof(last)); lastCmd = cmd; g_computeDispatched = false; }
+    // native720p-v1 (Pillar 4.1): compute the scissor FIRST and drop degenerate / zero-area draws before any
+    // state is recorded. On the no-JIT iOS path every recorded draw costs a full Vulkan state flush (pipeline
+    // bind + push constants + 2 descriptor binds + viewport/scissor); a zero-area scissor or viewport
+    // rasterizes nothing, so binding state for it is pure cp_record_ms (7.0-12.9 ms at 5,400-6,945 draws/frame).
+    // `last` is left untouched on the skip: nothing was bound, so it still describes the actually-bound state
+    // (overhaul4's post-bind skip had to re-sync `last` because the pipeline / descriptor binds had happened).
+    int scX0 = 0, scY0 = 0, scX1 = 0, scY1 = 0;
+    {
+        auto stl = Reg<reg::PA_SC_WINDOW_SCISSOR_TL>();
+        auto sbr = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
+        scX0 = stl.tl_x; scY0 = stl.tl_y; scX1 = sbr.br_x; scY1 = sbr.br_y;
+        if (!stl.window_offset_disable)
+        {
+            auto wo = Reg<reg::PA_SC_WINDOW_OFFSET>();
+            scX0 += wo.window_x_offset; scX1 += wo.window_x_offset; scY0 += wo.window_y_offset; scY1 += wo.window_y_offset;
+        }
+        scX0 = R(scX0 * ssx); scX1 = R(scX1 * ssx); scY0 = R(scY0 * ssy); scY1 = R(scY1 * ssy);
+        if (shr < 1.0f) { scX0 = int(std::floor(scX0 * shr)); scX1 = int(std::ceil(scX1 * shr)); scY0 = int(std::floor(scY0 * shr)); scY1 = int(std::ceil(scY1 * shr)); }
+        const int limW = shr < 1.0f ? int(std::floor(W * shr)) : int(W), limH = shr < 1.0f ? int(std::floor(H * shr)) : int(H);
+        scX0 = std::clamp(scX0, 0, limW); scX1 = std::clamp(scX1, 0, limW);
+        scY0 = std::clamp(scY0, 0, limH); scY1 = std::clamp(scY1, 0, limH);
+        if (scX1 <= scX0 || scY1 <= scY0) { r.skip[9]++; return; }   // zero-area scissor / viewport: rasterizes nothing
+        // cool mode: degenerate draws (a scissor of a few pixels) are dropped before any state is recorded - on the
+        // no-JIT iOS path a draw costs a full Vulkan state flush, and a 4x4 scissor is (almost) no pixels (r.skip[10]).
+        if (VideoOptionsCool() && uint64_t(scX1 - scX0) * uint64_t(scY1 - scY0) < 16) { r.skip[10]++; return; }
+    }
     DynState cur;   // (every field is assigned below)
     cur.pipe = pipe;
     cur.vrs = 0;
@@ -4088,24 +4116,7 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
 
     cur.vp = { 0, 0, shr < 1.0f ? std::floor(W * shr) : W, shr < 1.0f ? std::floor(H * shr) : H, 0.0f, 1.0f };
     if (memcmp(&cur.vp, &last.vp, sizeof(cur.vp))) r.stateChanges[4]++, vkCmdSetViewport(cmd, 0, 1, &cur.vp);
-    auto stl = Reg<reg::PA_SC_WINDOW_SCISSOR_TL>();
-    auto sbr = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
-    int sx0 = stl.tl_x, sy0 = stl.tl_y, sx1 = sbr.br_x, sy1 = sbr.br_y;
-    if (!stl.window_offset_disable)
-    {
-        auto wo = Reg<reg::PA_SC_WINDOW_OFFSET>();
-        sx0 += wo.window_x_offset; sx1 += wo.window_x_offset; sy0 += wo.window_y_offset; sy1 += wo.window_y_offset;
-    }
-    sx0 = R(sx0 * ssx); sx1 = R(sx1 * ssx); sy0 = R(sy0 * ssy); sy1 = R(sy1 * ssy);
-    if (shr < 1.0f) { sx0 = int(std::floor(sx0 * shr)); sx1 = int(std::ceil(sx1 * shr)); sy0 = int(std::floor(sy0 * shr)); sy1 = int(std::ceil(sy1 * shr)); }
-    const int limW = shr < 1.0f ? int(cur.vp.width) : int(W), limH = shr < 1.0f ? int(cur.vp.height) : int(H);
-    sx0 = std::clamp(sx0, 0, limW); sx1 = std::clamp(sx1, 0, limW);
-    sy0 = std::clamp(sy0, 0, limH); sy1 = std::clamp(sy1, 0, limH);
-    if (sx1 <= sx0 || sy1 <= sy0) { r.skip[9]++; last = cur; last.sc = { { -1, -1 }, { 0, 0 } }; memset(&last.bc, 0xFF, sizeof(DynState) - offsetof(DynState, bc)); return; }
-    // cool mode: degenerate draws (a scissor of a few pixels) are dropped before any state is recorded - on the
-    // no-JIT iOS path a draw costs a full Vulkan state flush, and a 4x4 scissor is (almost) no pixels (r.skip[10]).
-    if (VideoOptionsCool() && uint64_t(sx1 - sx0) * uint64_t(sy1 - sy0) < 16) { r.skip[10]++; last = cur; last.sc = { { -1, -1 }, { 0, 0 } }; memset(&last.bc, 0xFF, sizeof(DynState) - offsetof(DynState, bc)); return; }
-    cur.sc = { { sx0, sy0 }, { uint32_t(sx1 - sx0), uint32_t(sy1 - sy0) } };
+    cur.sc = { { scX0, scY0 }, { uint32_t(scX1 - scX0), uint32_t(scY1 - scY0) } };   // native720p-v1 (Pillar 4.1): computed + degenerate-skipped before the binds - see the hoist above
     static const bool tinyScissor = getenv("BO3_DBG_TINY_SCISSOR") != nullptr;   // (diagnostics: no pixel work - what the vertices and passes cost alone)
     if (tinyScissor) cur.sc = { { 0, 0 }, { 1, 1 } };
     // diagnostics: 1x1 scissor on big targets - vertex work stays, pixel work goes (cost split)

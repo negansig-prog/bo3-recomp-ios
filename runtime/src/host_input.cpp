@@ -34,6 +34,86 @@ std::string ConfigValue(const char* key);   // xam.cpp
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+// native720p-v1 (Pillar 4.2): ProMotion 120 Hz promotion + CAMetalLayer tuning via the Objective-C runtime.
+// ios_support.mm's IosEnableHighRefreshRate() logged "no Metal layer found - the refresh rate was left
+// alone" (its connectedScenes walk runs before SDL's view is reachable from there). HostInputUpdate() runs
+// on the main thread every frame, so this retries from there (max 30 tries, 1 s apart) until the layer shows
+// up, then: maximumDrawableCount = 3, presentsWithTransaction = NO, and a CADisplayLink with
+// preferredFrameRateRange {120,120,120} so a ProMotion display scans out at 120 Hz. Every selector is
+// feature-detected; a failure logs once and never breaks the game.
+#include <objc/runtime.h>
+#include <objc/message.h>
+#include <dlfcn.h>
+
+static void Bo3HzTick(id, SEL, id) {}   // (the CADisplayLink target's no-op; "v@:@")
+struct Bo3FrameRateRange { float minimum, maximum, preferred; };
+
+static id Bo3FindMetalLayerDeep(id view, int depth)
+{
+    if (!view || depth > 6) return nil;
+    id layer = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
+    if (layer && object_isKindOfClass(layer, objc_getClass("CAMetalLayer"))) return layer;
+    id subs = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+    if (!subs) return nil;
+    id en = ((id(*)(id, SEL))objc_msgSend)(subs, sel_registerName("objectEnumerator"));
+    while (id sub = ((id(*)(id, SEL))objc_msgSend)(en, sel_registerName("nextObject")))
+        if (id found = Bo3FindMetalLayerDeep(sub, depth + 1)) return found;
+    return nil;
+}
+
+static id Bo3MetalLayerFrom(id collection)   // (a window / scene set -> first CAMetalLayer in any view tree)
+{
+    if (!collection) return nil;
+    id en = ((id(*)(id, SEL))objc_msgSend)(collection, sel_registerName("objectEnumerator"));
+    while (id obj = ((id(*)(id, SEL))objc_msgSend)(en, sel_registerName("nextObject")))
+        if (id found = Bo3FindMetalLayerDeep(obj, 0)) return found;
+    return nil;
+}
+
+// true once the layer is tuned + the display link attached (or nothing more to try)
+static bool IosPromoteMetalLayer(int tryNo)
+{
+    id app = ((id(*)(id, SEL))objc_msgSend)(objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+    if (!app) return true;   // (no UIKit: nothing to promote)
+    id layer = Bo3MetalLayerFrom(((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes")));
+    if (!layer) layer = Bo3MetalLayerFrom(((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")));
+    if (!layer) return false;   // (SDL's view is not in the hierarchy yet: retry)
+    if (((BOOL(*)(id, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setMaximumDrawableCount:")))
+        ((void(*)(id, SEL, long))objc_msgSend)(layer, sel_registerName("setMaximumDrawableCount:"), 3);
+    if (((BOOL(*)(id, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setPresentsWithTransaction:")))
+        ((void(*)(id, SEL, char))objc_msgSend)(layer, sel_registerName("setPresentsWithTransaction:"), 0);
+    Class dlCls = objc_getClass("CADisplayLink");
+    Class base = objc_getClass("NSObject");
+    if (!dlCls || !base) return true;   // (layer tuned; no QuartzCore display link available)
+    static Class targetCls = nil;
+    if (!targetCls)
+    {
+        targetCls = objc_allocateClassPair(base, "Bo3HzTarget", 0);
+        class_addMethod(targetCls, sel_registerName("tick:"), (IMP)Bo3HzTick, "v@:@");
+        objc_registerClassPair(targetCls);
+    }
+    id target = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)(targetCls, sel_registerName("alloc")), sel_registerName("init"));
+    id dl = ((id(*)(id, SEL, id, SEL))objc_msgSend)(dlCls, sel_registerName("displayLinkWithTarget:selector:"), target, sel_registerName("tick:"));
+    if (!dl) return true;
+    Bo3FrameRateRange range{ 120.f, 120.f, 120.f };
+    if (((BOOL(*)(id, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFrameRateRange:")))
+        ((void(*)(id, SEL, Bo3FrameRateRange))objc_msgSend)(dl, sel_registerName("setPreferredFrameRateRange:"), range);
+    else if (((BOOL(*)(id, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFramesPerSecond:")))
+        ((void(*)(id, SEL, int))objc_msgSend)(dl, sel_registerName("setPreferredFramesPerSecond:"), 120);
+    ((void(*)(id, SEL, char))objc_msgSend)(dl, sel_registerName("setPaused:"), 0);
+    id rl = ((id(*)(id, SEL))objc_msgSend)(objc_getClass("NSRunLoop"), sel_registerName("mainRunLoop"));
+    void* fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW);
+    id modes = fnd ? *(id*)dlsym(fnd, "NSRunLoopCommonModes") : nil;
+    if (rl && modes) ((void(*)(id, SEL, id, id))objc_msgSend)(dl, sel_registerName("addToRunLoop:forMode:"), rl, modes);
+    ((id(*)(id, SEL))objc_msgSend)(dl, sel_registerName("retain"));   // (keep it alive past this frame's autorelease pool)
+    static id s_keep[2] = { nil, nil };
+    s_keep[0] = dl; s_keep[1] = target;
+    Log("native720p-v1: CAMetalLayer found (try %d) - maximumDrawableCount 3, presentsWithTransaction NO, display link 120 Hz", tryNo);
+    return true;
+}
+#endif
+
 namespace
 {
 SDL_Gamepad* s_pad = nullptr;
@@ -594,6 +674,9 @@ void DvarFuzz(double t)
 std::atomic<float> g_lodScale{ 1.0f };
 std::atomic<bool> g_lodTouched{ false };
 void HostInputSetLodScale(float scale) { g_lodScale = scale; g_lodTouched = true; }
+// native720p-v1: the four r_lod* dvars are locked (scale 16 / bias 8) unconditionally every 1.0 s during gameplay,
+// on top of the cool-mode item set below (which still runs for the other simplification dvars).
+static bool g_lodLocked = true;
 
 // BO3_DVAR_SET="<name hash hex>=<float>,...": keeps those dvars at the given values (the way the dvar fuzzing found them; also what
 // a quality setting would do). Applied from BO3_DVAR_SET_AFTER seconds (default 20) on, once the dvar pool exists.
@@ -604,14 +687,18 @@ void DvarSet(double t)
     // it saturates. (The skinned scale and both biases had no effect.) The dvar names are hashed with FNV-1 (basis 0xE5770569, prime 0x1000193,
     // lower case, the terminating NUL included: sub_822C3E30 in the game) - this is how r_lod* were identified.
     static const char* e = getenv("BO3_DVAR_SET");
-    if (!e && !g_lodTouched.load() && !VideoOptionsCool()) return;   // (nothing asked: the game's own value stays)
+    // native720p-v1: g_lodLocked keeps DvarSet alive even with no env / no cool mode / no options touch, so the
+    // unconditional r_lod* lock below always runs (it is what stopped the mid-game reverts to 0).
+    if (!e && !g_lodTouched.load() && !VideoOptionsCool() && !g_lodLocked) return;   // (nothing asked: the game's own value stays)
     static const double after = getenv("BO3_DVAR_SET_AFTER") ? atof(getenv("BO3_DVAR_SET_AFTER")) : 20.0;
     // fps8: the apply period is 2 s while cool mode is on (late-registered map dvars - sm_enable, fx_enable,
     // r_portalMinClipArea, r_drawDecals, r_drawWater, r_specular, r_fog, r_dof_enable - only exist once zm_zod
     // has loaded, and every map load resets r_lodScaleRigid / r_lodBiasRigid / r_lodScaleSkinned /
     // r_lodBiasSkinned; re-asserting every ~2 s keeps them enforced), and 1 s otherwise (the A/B mode keeps its
     // 0.25 s cadence). The +0x18 copy is only written when it differs, so an idle re-apply costs no guest writes.
-    static const double period = getenv("BO3_DVAR_SET_AB") ? 0.25 : (VideoOptionsCool() ? 2.0 : 1.0);
+    // native720p-v1: the apply cadence is 1.0 s while the LOD lock is active (the task's every-1.0-second enforcement);
+    // the A/B mode keeps its 0.25 s cadence.
+    static const double period = getenv("BO3_DVAR_SET_AB") ? 0.25 : (g_lodLocked ? 1.0 : (VideoOptionsCool() ? 2.0 : 1.0));
     static double next = 0;
     struct Item { uint32_t hash, addr; float value; bool lod = false; int logged = 0; };   // logged: 0 = never, 1 = logged as found, 2 = logged as NOT found
     static std::vector<Item> items;
@@ -623,7 +710,9 @@ void DvarSet(double t)
         parsed = true;
         if (!e)
         {
-            items.push_back({ 0xCA687E5Cu, 0, 1.0f, true });
+            // native720p-v1: the base r_lodScaleRigid entry rides the LOCKED value (16) from the start; the
+            // unconditional apply loop below keeps all four r_lod* dvars at scale 16 / bias 8 every 1.0 s.
+            items.push_back({ 0xCA687E5Cu, 0, 16.0f, true });
             e = "";
             if (VideoOptionsCool())
             {
@@ -641,6 +730,7 @@ void DvarSet(double t)
                 items.push_back({ 0x7C6FEEA1u, 0, 8.0f });   // r_lodBiasRigid (verified)
                 items.push_back({ 0xFA9C54E1u, 0, 16.0f });   // r_lodScaleSkinned
                 items.push_back({ 0xA9507E8Cu, 0, 8.0f });   // r_lodBiasSkinned
+                // (the same four the unconditional native720p-v1 lock below enforces every 1.0 s)
                 items.push_back({ 0xFC5F173Du, 0, 4096.0f });   // r_portalMinClipArea: small portals stop rendering
                 items.push_back({ 0x43AE6A0Du, 0, 0.0f });   // fx_enable: effects off
                 items.push_back({ 0xEAB888DAu, 0, 0.0f });   // r_drawDecals
@@ -739,7 +829,12 @@ void DvarSet(double t)
     for (auto& it : items)
     {
         if (!it.addr) continue;
-        float want = (ab && !g_ab) || (abSecs > 0 && !stateB) ? ReadF(it.addr + 0x28) : it.lod ? g_lodScale.load() : it.value;
+        // native720p-v1: the four r_lod* dvars are LOCKED at scale 16 / bias 8 every 1.0 s unconditionally during
+        // gameplay (g_lodLocked): the apply value no longer rides g_lodScale (the Options panel) for them, so a map
+        // load / round transition / options toggle can never drop them back to 0 (overhaul4's mid-game revert).
+        // The A/B experiment overrides still win (they explicitly test the game's own values).
+        const bool lodLock = g_lodLocked && (it.hash == 0xCA687E5Cu || it.hash == 0x7C6FEEA1u || it.hash == 0xFA9C54E1u || it.hash == 0xA9507E8Cu);
+        float want = (ab && !g_ab) || (abSecs > 0 && !stateB) ? ReadF(it.addr + 0x28) : it.lod && !lodLock ? g_lodScale.load() : it.value;
         uint32_t v; memcpy(&v, &want, 4);
         if (GuestRead32(it.addr + 8) != v) { GuestWrite32(it.addr + 8, v); GuestWrite32(it.addr + 0x18, v); }
         // (+0x18 holds a separate copy the game's renderer reads: only write it when it actually differs, so a
@@ -1044,6 +1139,33 @@ void HostInputEvent(const SDL_Event& e)
 
 void HostInputUpdate()
 {
+    // native720p-v1 (Pillar 1): full sharp 720p. video_options.cpp's cool preset writes render_scale 0.67 on
+    // first launch and persists it in bo3recomp.ini; the task locks the internal render scale at 1.0
+    // (1280x720 sharp) while cool mode's non-destructive GPU savings (bloom / depth-pass skips, staggered
+    // hashes) stay active. One-shot here - the main loop runs after VideoOptionsInit (main.cpp:436) - so the
+    // player can still change the scale in the options panel afterwards.
+    static bool s_scaleLocked = false;
+    if (!s_scaleLocked)
+    {
+        s_scaleLocked = true;
+        RendererSetScale(1.0f);
+        Log("native720p-v1: render scale locked to x1.0 (full sharp 720p)");
+    }
+#ifdef __APPLE__
+    // native720p-v1 (Pillar 4.2): ProMotion 120 Hz promotion (IosPromoteMetalLayer above) - retry until the
+    // CAMetalLayer shows up (max 30 tries, 1 s apart); this runs on the main thread, where UIKit wants to be.
+    {
+        static std::chrono::steady_clock::time_point s_hzNext;
+        static int s_hzTries = 0;
+        static bool s_hzDone = false;
+        if (!s_hzDone && s_hzTries < 30 && std::chrono::steady_clock::now() >= s_hzNext)
+        {
+            s_hzNext = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            s_hzDone = IosPromoteMetalLayer(++s_hzTries);
+            if (!s_hzDone && s_hzTries >= 30) Log("native720p-v1: no CAMetalLayer after %d tries - refresh rate left alone", s_hzTries);
+        }
+    }
+#endif
     // A controller that was already connected when the game started gives no "added" event here (the launcher's SDL session consumed it, or the
     // system reports it before the game's own SDL is up; iOS): look for it now and then until one is open
     if (!s_pad)

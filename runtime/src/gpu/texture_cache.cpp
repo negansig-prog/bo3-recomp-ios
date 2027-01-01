@@ -1724,6 +1724,43 @@ static void EvictTextures(uint64_t minAge, size_t maxCount)
     Log("texture: %zu unused textures released (%zu left)", dead.size(), c.textures.size());
 }
 
+// native720p-v1 (Pillar 2): zero-eviction residency helpers.
+// HostAvailableBytes: what the process can still allocate before jetsam (os_proc_available_memory, iOS 13+),
+// with the Mach vm_statistics64 fallback (free + inactive pages - what the system can hand out).
+static uint64_t HostAvailableBytes()
+{
+#ifdef BO3_IOS
+    uint64_t avail = os_proc_available_memory();
+    if (avail) return avail;
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) == KERN_SUCCESS)
+        return (uint64_t(vs.free_count + vs.inactive_count)) * 4096;
+#endif
+    return 0;
+}
+// CachedTextureBytes: rough device-memory total of the live texture cache (RGBA8-decoded uploads ~4 B/texel
+// + a 33% mip chain; compressed sources stay an over-estimate, which only makes the cap fire sooner = safe).
+// O(n) over <= ~20k entries, run a few times a second - negligible next to the evict/re-upload churn it gates.
+static uint64_t CachedTextureBytes()
+{
+    uint64_t total = 0;
+    for (auto& kv : c.textures)
+    {
+        const VkImageObj& im = kv.second.img;
+        if (!im.image) continue;
+        uint64_t px = uint64_t(im.width) * im.height * std::max(1u, im.layers);
+        total += px * 4 + (im.mips > 1 ? (px * 4) / 3 : 0);
+    }
+    return total;
+}
+// ZeroEvictAllowed: >= 3.0 GB available AND < 3.5 GB cached -> no eviction runs at all (the task's
+// zero-eviction window: overhaul4 evicted 400-700 textures every ~5 s at 120 fps while 6,139 MB was free).
+static bool ZeroEvictAllowed()
+{
+    return HostAvailableBytes() >= (3ull << 30) && CachedTextureBytes() < (3584ull << 20);
+}
+
 void TextureCacheBeginFrame(uint32_t frameIndex, bool newFrame)
 {
     c.frame = frameIndex;
@@ -1731,31 +1768,35 @@ void TextureCacheBeginFrame(uint32_t frameIndex, bool newFrame)
     c.untileOffset = 0;
     c.poolSerial++;
     if (newFrame) c.frameCounter++;   // textures are re-validated once per guest frame
-    if (newFrame && c.frameCounter % 600 == 0) EvictUnusedTextures();
+    // native720p-v1 (Pillar 2): zero-eviction residency. overhaul4's logs showed 400-700 textures evicted
+    // every ~5 s at 120 fps - the %600-frame EvictUnusedTextures pass fires every 5 s at 120 fps and drops
+    // everything unused for 1800 frames (15 s) - while 6,139 MB was free, forcing 150-327 re-uploads and
+    // 1,500-2,114 descriptor-set rebuilds. Now: while >= 3.0 GB is available AND the cache holds < 3.5 GB,
+    // no eviction runs at all; below 2.5 GB only textures unused for > 300 s (36000 frames at 120 fps)
+    // expire, in gentle batches, so gpu-cp never stutters.
+    if (newFrame && c.frameCounter % 600 == 0 && !ZeroEvictAllowed()) EvictUnusedTextures();
     if (newFrame && c.frameCounter % 30 == 0)
     {
         UpdateMemoryPressure();
         // low on memory: release the least recently used textures (they are uploaded again when a draw needs them)
-        // overhaul4: High-RAM Residency - when >= 4 GB free, keep textures longer and evict less aggressively.
-        if (s_memPressure >= 2 && c.frameCounter % 60 == 0 && c.textures.size() > 256) {
-            static const bool highRam = os_proc_available_memory() > (4ull * 1024 * 1024 * 1024); // >= 4 GB available
-            if (highRam) EvictTextures(180, std::max<size_t>(32, c.textures.size() / 8)); // +1024 MB budget, 180s TTL, evict fewer
-            else EvictTextures(120, std::max<size_t>(64, c.textures.size() / 4));
-        }
-        else if (s_memPressure == 1 && c.frameCounter % 300 == 0 && c.textures.size() > 512) EvictTextures(600, SIZE_MAX);
+        if (ZeroEvictAllowed()) { /* >= 3 GB free + < 3.5 GB cached: keep everything resident */ }
+        else if (HostAvailableBytes() < (25ull << 30) && c.frameCounter % 60 == 0 && c.textures.size() > 256)
+            EvictTextures(36000, std::max<size_t>(8, c.textures.size() / 16));   // < 2.5 GB: expire only > 300 s unused, gentle batches
+        else if (HostAvailableBytes() < (25ull << 30) && c.frameCounter % 300 == 0 && c.textures.size() > 512)
+            EvictTextures(36000, SIZE_MAX);   // (same > 300 s rule on the slower sweep)
     }
     // Objects retired 3+ frames ago are no longer referenced by any command buffer.
     static const uint64_t graveLife = getenv("BO3_GRAVEYARD_FRAMES") ? uint64_t(atoi(getenv("BO3_GRAVEYARD_FRAMES"))) : g_vk.props.vendorID == 0x8086 ? 60 : 3;   // frames retired objects live (Intel igvk 31.0.101.2111 crashed at the game -> end screen change with 3: it still touches what was freed)
-    // overhaul4: Amortized Graveyard - cap reap loop at 16 unused textures per frame to avoid single-frame stall
+    // native720p-v1 (Pillar 2): Amortized Graveyard - cap reap loop at 8 unused textures per frame (task) so gpu-cp never stutters
     static uint64_t lastReapFrame = 0;
     static size_t reapCount = 0;
     if (c.frameCounter != lastReapFrame) { lastReapFrame = c.frameCounter; reapCount = 0; }
-    for (auto it = c.graveyard.begin(); it != c.graveyard.end() && reapCount < 16;)
+    for (auto it = c.graveyard.begin(); it != c.graveyard.end() && reapCount < 8;)
     {
         if (c.frameCounter >= it->first + graveLife) { it->second(); it = c.graveyard.erase(it); reapCount++; }
         else ++it;
     }
-    // (reapCount tracked per frame to enforce the 16/frame cap)
+    // (reapCount tracked per frame to enforce the 8/frame cap)
 }
 
 void TextureCacheRegisterResolve(uint32_t phys, VkImageObj* img, uint32_t, uint32_t, bool swapRB, float scale)

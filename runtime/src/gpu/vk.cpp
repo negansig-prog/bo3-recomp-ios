@@ -22,6 +22,10 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <pthread/qos.h>   // native720p-v1 (Pillar 3.4): QOS_CLASS_UTILITY pipeline-cache writer
+#include <objc/runtime.h>   // native720p-v1 (Pillar 3.1): MTLBinaryArchive via the Objective-C runtime
+#include <objc/message.h>
 #endif
 #ifdef __ANDROID__
 #include <adrenotools/driver.h>
@@ -393,6 +397,51 @@ static void CuratedUploadMaybe()   // (after the cache was written to disk; at m
 #endif
 }
 
+#ifdef __APPLE__
+// native720p-v1 (Pillar 3.1): native Apple MTLBinaryArchive - shadercache/bo3_a20.metallib.
+// MTLDevice.h:1102 newBinaryArchiveWithDescriptor:error: opens (descriptor.url set) or creates (url nil) the
+// archive; it is kept alive for the app's lifetime and serialized next to every pipelines.bin write (the
+// coalescing writer thread below). MoltenVK 1.4 builds its MTLRenderPipelineDescriptors internally and exposes
+// no binaryArchives injection point (MVKConfiguration has no such field), so the archive cannot yet accelerate
+// MoltenVK's own compilations - but the file is the driver-level machine-code cache slot for the A20 Pro: when
+// a future MoltenVK exposes the attach point, or the archive is populated at dev time and shipped, this same
+// path picks it up. Everything is feature-detected; a failure logs once and never breaks the game.
+static void* s_mtlArchive = nil;
+static std::string s_mtlArchivePath;
+static void MtlArchiveSerialize()
+{
+    if (!s_mtlArchive || s_mtlArchivePath.empty()) return;
+    id url = ((id(*)(id, SEL, const char*))objc_msgSend)(objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
+    if (!url) return;
+    void* err = nil;
+    if (!((BOOL(*)(id, SEL, id, void**))objc_msgSend)(s_mtlArchive, sel_registerName("serializeToURL:error:"), url, &err))
+        LogWarn("vk: MTLBinaryArchive serialize failed");
+}
+static void MtlArchiveInit()
+{
+    void* metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+    if (!metal) return;
+    auto createDev = (void*(*)())dlsym(metal, "MTLCreateSystemDefaultDevice");
+    if (!createDev) return;
+    void* dev = createDev();
+    Class descCls = objc_getClass("MTLBinaryArchiveDescriptor");
+    if (!dev || !descCls) return;
+    char cwd[1024];
+    s_mtlArchivePath = getcwd(cwd, sizeof(cwd)) ? std::string(cwd) + "/shadercache/bo3_a20.metallib" : std::string("shadercache/bo3_a20.metallib");
+    mkdir("shadercache", 0755);
+    struct stat st;
+    id url = nil;
+    if (stat(s_mtlArchivePath.c_str(), &st) == 0)
+        url = ((id(*)(id, SEL, const char*))objc_msgSend)(objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
+    id desc = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)(descCls, sel_registerName("alloc")), sel_registerName("init"));
+    if (url) ((void(*)(id, SEL, id))objc_msgSend)(desc, sel_registerName("setUrl:"), url);
+    void* err = nil;
+    s_mtlArchive = ((void*(*)(id, SEL, id, void**))objc_msgSend)(dev, sel_registerName("newBinaryArchiveWithDescriptor:error:"), desc, &err);
+    if (s_mtlArchive) Log("vk: MTLBinaryArchive %s (%s)", url ? "opened" : "created", s_mtlArchivePath.c_str());
+    else LogWarn("vk: MTLBinaryArchive unavailable");
+}
+#endif
+
 void VkSavePipelineCache()
 {
     if (!g_vk.pipelineCache) return;
@@ -421,26 +470,61 @@ void VkSavePipelineCache()
         break;   // wrote less than the buffer: `got` is the exact size
     }
     if (got == 0) return;   // overhaul3: save atomically whenever anything was written (cap > 0); the lastSize dedup could skip a re-save whose content changed at the same size
-    // overhaul4: the fwrite of a 16-512 MB blob used to run on the caller (the pipeline / render thread) and stall
-    // it for hundreds of ms. The data is already copied into `blob`, so hand the write to a detached thread; a
-    // single std::atomic<bool> guard keeps exactly one writer alive - a second request while one runs is dropped
-    // (the 30 s PipelineWorker timer re-saves later anyway).
-    static std::atomic<bool> s_saveWriting{ false };
-    if (s_saveWriting.exchange(true)) return;
-    std::thread([blob = std::move(blob), got, r2]() {
-        mkdir("shadercache", 0755);
-        if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
-        {
-            bool ok = fwrite(blob.data(), 1, got, f) == got;
-            fclose(f);
-            if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0)
-            {
-                Log("vk: pipeline cache saved (%zu KiB%s)", got / 1024, r2 == VK_INCOMPLETE ? ", partial - the driver hit its limit" : "");
-                CuratedUploadMaybe();
+    // native720p-v1 (Pillar 3.4): TRUE off-thread disk saves. overhaul4 spawned a detached thread per save and
+    // DROPPED a second request while one ran (the atomic guard); overlapping saves could also interleave on
+    // pipelines.bin.tmp. Now one dedicated QOS_CLASS_UTILITY writer thread owns every write: the caller (t0 /
+    // gpu-cp, the PipelineWorker timer, app suspend) snapshots vkGetPipelineCacheData into `blob` and hands it
+    // over under s_pcwLock; a snapshot arriving before the writer wakes replaces the queued one (coalescing -
+    // only the newest is written). t0 never runs fopen / fwrite / rename / serializeToURL:.
+    static std::mutex s_pcwLock;
+    static std::condition_variable s_pcwCv;
+    static std::vector<char> s_pcwBlob;
+    static size_t s_pcwGot = 0;
+    static VkResult s_pcwR2 = VK_ERROR_UNKNOWN;
+    static bool s_pcwPending = false;
+    static std::atomic<bool> s_pcwStarted{ false };
+    {
+        std::lock_guard<std::mutex> lk(s_pcwLock);
+        s_pcwBlob = std::move(blob);
+        s_pcwGot = got;
+        s_pcwR2 = r2;
+        s_pcwPending = true;
+    }
+    if (!s_pcwStarted.exchange(true))
+        std::thread([] {
+            pthread_setname_np(pthread_self(), "pipecache-write");
+#ifdef __APPLE__
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+            for (;;) {
+                std::vector<char> blob;
+                size_t got = 0;
+                VkResult r2 = VK_ERROR_UNKNOWN;
+                {
+                    std::unique_lock<std::mutex> lock(s_pcwLock);
+                    s_pcwCv.wait(lock, [] { return s_pcwPending; });
+                    blob.swap(s_pcwBlob);   // take the newest snapshot; one arriving mid-write re-arms s_pcwPending
+                    got = s_pcwGot;
+                    r2 = s_pcwR2;
+                    s_pcwPending = false;
+                }
+                mkdir("shadercache", 0755);
+                if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
+                {
+                    bool ok = fwrite(blob.data(), 1, got, f) == got;
+                    fclose(f);
+                    if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0)
+                    {
+                        Log("vk: pipeline cache saved (%zu KiB%s)", got / 1024, r2 == VK_INCOMPLETE ? ", partial - the driver hit its limit" : "");
+#ifdef __APPLE__
+                        MtlArchiveSerialize();   // native720p-v1 (Pillar 3.1): keep the Metal binary archive in step
+#endif
+                        CuratedUploadMaybe();
+                    }
+                }
             }
-        }
-        s_saveWriting = false;
-    }).detach();
+        }).detach();
+    s_pcwCv.notify_all();
 }
 
 // Copy mode: GPU memory of its own for guest physical memory (no sharing possible), mapped for the
@@ -1463,6 +1547,9 @@ void VkInit()
     dci.ppEnabledExtensionNames = devExts.data();
     VK_CHECK(vkCreateDevice(g_vk.phys, &dci, nullptr, &g_vk.device));
     volkLoadDevice(g_vk.device);   // device functions called straight into the driver
+#ifdef __APPLE__
+    MtlArchiveInit();   // native720p-v1 (Pillar 3.1): open/create shadercache/bo3_a20.metallib (feature-detected)
+#endif
     // before 1.3: the core names point to the extensions' functions
     if (!vkCmdBeginRendering) vkCmdBeginRendering = vkCmdBeginRenderingKHR;
     if (!vkCmdEndRendering) vkCmdEndRendering = vkCmdEndRenderingKHR;
