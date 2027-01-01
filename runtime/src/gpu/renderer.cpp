@@ -2384,7 +2384,7 @@ void ShaderCacheStore(uint64_t h, const TranslatedShader& t)
         cp(t.spirv); cp(t.spirvRect); cp(t.spirvQuad); cp(t.spirvMx);
         std::lock_guard<std::mutex> lock(s_spvLock);
         s_spvMem[h] = std::move(blob);
-        if (++s_spvSince >= 16) { s_spvSince = 0; SpvCacheFlushLocked(); }
+        if (++s_spvSince >= 1) { s_spvSince = 0; SpvCacheFlushLocked(); }   // overhaul3: flush EVERY store - all 748+ map & menu shaders persist in spv_cache.bin across boots
     }
 }
 
@@ -3006,13 +3006,13 @@ static struct PreloadMop
 
 static void PreloadMopStep(const std::string& map, std::vector<PipelineDesc>& list)
 {
-    if (++s_mop.frames % 15) return;
+    s_mop.frames++;   // overhaul3: run every frame (the % 15 throttle let late-streaming zm_zod shaders sit unbuilt at the gate)
     const auto now = std::chrono::steady_clock::now();
     static auto lastMerge = std::chrono::steady_clock::now();
     if (now - lastMerge > std::chrono::seconds(10)) { lastMerge = now; ManifestMergeInto(list); }
     uint32_t built = 0;
-    int budget = 16, scanned = 0;
-    for (size_t i = 0; i < list.size() && budget > 0 && scanned++ < 1024; i++)
+    int budget = 64, scanned = 0;   // overhaul3: bigger per-frame budget
+    for (size_t i = 0; i < list.size() && budget > 0 && scanned++ < 4096; i++)
     {
         const PipelineDesc& d = list[i];
         if (r.pipelines.count(std::string(std::string_view((const char*)&d, sizeof(d))))) continue;
@@ -3025,8 +3025,11 @@ static void PreloadMopStep(const std::string& map, std::vector<PipelineDesc>& li
         s_mop.built++;
         budget--;
     }
+    // overhaul3: r.shaders.size() joins the signature - late-streaming zm_zod shaders (newly ensured while the
+    // scan runs) change it, resetting lastProgress so the load gate stays held while the manifest is still growing
     const uint64_t sig = uint64_t(list.size()) * 0x9E3779B97F4A7C15ull ^ uint64_t(s_mop.built) * 0xC2B2AE3D27D4EB4Full
-                       ^ uint64_t(s_jobsPending.load() + s_pipeJobsPending.load()) * 0x165667B19E3779F9ull;
+                       ^ uint64_t(s_jobsPending.load() + s_pipeJobsPending.load()) * 0x165667B19E3779F9ull
+                       ^ uint64_t(r.shaders.size()) * 0xBF58476D1CE4E5B9ull;
     if (sig != s_mop.sig || built) { s_mop.sig = sig; s_mop.lastProgress = now; }
     if (now - s_mop.lastProgress > std::chrono::seconds(10) || now > s_mop.deadline || s_mop.frames > 10800)
     {
@@ -3604,17 +3607,19 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     // Textures first: binding them may need layout transitions, which cannot happen inside
     // a rendering pass.
     if (TimingMode() >= 2 && !r.inPass) TimingMarkRaw("between passes: before texture setup");
-    // overhaul2: consecutive draws with the same shader pair AND the same texture fetch registers reuse the descriptor
-    // set built for the previous draw: TextureCacheBuildSet's per-draw 32-slot scan + hashing was a large share of
-    // cp_record_ms on 6,000+ draw frames (the 6,521 descriptor updates/frame). The skip needs the render-pass state and
-    // the command buffer to be unchanged (a pass end or a compute dispatch between two draws can invalidate the layout
-    // transitions the previous set relies on), and g_frameLog always rebuilds.
+    // overhaul3: per-command-buffer bound-descriptor cache (replaces the single-entry s_texSig skip, which
+    // thrashed on frames alternating between two texture sets - every alternating draw paid the 32-slot
+    // register scan + hash + vkUpdateDescriptorSets + vkCmdBindDescriptorSets). Key = lastBoundTexHash:
+    // the texture-fetch registers (the 6-word slot layout carries each slot's sampler-binding words too)
+    // folded with the shader-object identity and the pass state; the UBO side rides the fixed guest buffer
+    // + per-draw push block. Any frame flip / compute dispatch / frame-log forces a rebuild (same guards as
+    // the single-entry version). At most 64 sets are remembered per frame (the descriptor pool is reset in
+    // BeginFrame; g_frameSerial is monotonic).
     VkDescriptorSet set1;
     {
-        static uint64_t s_texSig = ~0ull;
-        static VkDescriptorSet s_texSigSet = VK_NULL_HANDLE;
-        static VkCommandBuffer s_texSigCmd = VK_NULL_HANDLE;
-        static bool s_texSigInPass = false;
+        static std::unordered_map<uint64_t, VkDescriptorSet> s_texSets;
+        static uint64_t s_texSetFrame = ~0ull;
+        if (s_texSetFrame != g_frameSerial) { s_texSets.clear(); s_texSetFrame = g_frameSerial; }
         uint64_t sig = 1469598103934665603ull;
         const uint32_t usedT = vs->t.texturesUsed | ps->t.texturesUsed;
         for (int t = 0; t < 32; t++)
@@ -3623,12 +3628,14 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
                     sig = (sig ^ (uint64_t(GpuReg(0x4800 + t * 6 + w)) + 0x9E3779B97F4A7C15ull * (t * 6 + w))) * 1099511628211ull;
         sig = (sig ^ uint64_t(uintptr_t(&vs->t))) * 1099511628211ull;
         sig = (sig ^ uint64_t(uintptr_t(&ps->t))) * 1099511628211ull;
-        if (s_texSigCmd == cmd && !g_computeDispatched && !g_frameLog && sig == s_texSig && r.inPass == s_texSigInPass)
-            set1 = s_texSigSet;
+        sig = (sig ^ (r.inPass ? 0xB16B00B5B00DB16Bull : 0ull)) * 1099511628211ull;   // pass state is part of the key
+        auto sit = s_texSets.find(sig);
+        if (sit != s_texSets.end() && !g_computeDispatched && !g_frameLog)
+            set1 = sit->second;
         else
         {
             set1 = TextureCacheBuildSet(cmd, f.descPool, vs->t, ps->t, [] { EndPass(3); });
-            if (set1) { s_texSig = sig; s_texSigSet = set1; s_texSigCmd = cmd; s_texSigInPass = r.inPass; }
+            if (set1 && s_texSets.size() < 64) s_texSets[sig] = set1;
         }
     }
     if (TimingMode() >= 2 && !r.inPass) TimingMarkRaw("texture setup (uploads, untiling, transitions)");

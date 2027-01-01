@@ -396,7 +396,6 @@ void VkSavePipelineCache()
     if (!g_vk.pipelineCache) return;
     static std::mutex lock;
     std::lock_guard guard(lock);   // (the pipeline creation lock: no pipeline may finish between the size query and the write)
-    static size_t lastSize = 0;
     // overhaul2: query the exact size under the lock and write into it with 256 KiB of headroom. MoltenVK's null-buffer
     // probe is unreliable (it answers 0), so an under-sized probe falls back to the proven 32 MiB start and the loop
     // escalates on VK_INCOMPLETE - MoltenVK 1.4 reports the size it needed while logging "Error writing pipeline cache
@@ -405,7 +404,7 @@ void VkSavePipelineCache()
     // and only calls the save failed when nothing at all was written.
     size_t sz = 0;
     vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &sz, nullptr);
-    size_t cap = sz > 0 ? sz + 262144 : (32u * 1024u * 1024u);
+    size_t cap = sz > 0 ? std::min<size_t>(sz * 2 + 1048576, 512u * 1024u * 1024u) : (32u * 1024u * 1024u);   // overhaul3: retry headroom = sz * 2 + 1 MiB
     size_t got = 0;
     std::vector<char> blob;
     VkResult r2 = VK_ERROR_UNKNOWN;
@@ -416,10 +415,10 @@ void VkSavePipelineCache()
         r2 = vkGetPipelineCacheData(g_vk.device, g_vk.pipelineCache, &got, blob.data());
         if (r2 == VK_SUCCESS) break;
         if (r2 != VK_INCOMPLETE || got == 0) { LogWarn("vk: pipeline cache data failed (0x%X)", int(r2)); return; }
-        if (got >= cap) { cap = std::min<size_t>(got * 2 + 262144, 512u * 1024u * 1024u); continue; }   // grew mid-call: retry larger
+        if (got >= cap) { cap = std::min<size_t>(got * 2 + 1048576, 512u * 1024u * 1024u); continue; }   // grew mid-call: retry larger (+1 MiB headroom)
         break;   // wrote less than the buffer: `got` is the exact size
     }
-    if (got == 0 || got == lastSize) return;
+    if (got == 0) return;   // overhaul3: save atomically whenever anything was written (cap > 0); the lastSize dedup could skip a re-save whose content changed at the same size
     mkdir("shadercache", 0755);
     if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
     {
@@ -427,7 +426,6 @@ void VkSavePipelineCache()
         fclose(f);
         if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0)
         {
-            lastSize = got;
             Log("vk: pipeline cache saved (%zu KiB%s)", got / 1024, r2 == VK_INCOMPLETE ? ", partial - the driver hit its limit" : "");
             CuratedUploadMaybe();
         }
@@ -1578,12 +1576,19 @@ void VkInit()
             std::string old;
             if (FILE* kf = fopen("shadercache/pipelines.cfg", "r")) { char b[512] = {}; if (fgets(b, sizeof(b), kf)) old = b; fclose(kf); }
             bool died = access("shadercache/pipelines.loading", F_OK) == 0;
-            if (!blob.empty() && (died || old != key))
+            // overhaul3: never drop pipelines.bin on a configuration mismatch - the cfg key is diagnostic only now.
+            // A blob written for another GPU / driver is refused by vkCreatePipelineCache below (the empty-cache
+            // fallback covers it), and MoltenVK's blob carries its own magic + device identity, so a key change no
+            // longer throws away a cache that is still valid for this Apple GPU. Only a crashed previous start
+            // (the pipelines.loading marker left behind = a truncated read) still drops the blob.
+            if (!blob.empty() && died)
             {
-                LogWarn("vk: pipeline cache dropped (%s)", died ? "the last start died while reading it" : "MoltenVK configuration changed");
+                LogWarn("vk: pipeline cache dropped (the last start died while reading it)");
                 blob.clear();
                 unlink("shadercache/pipelines.bin");
             }
+            else if (!blob.empty() && !old.empty() && old != key)
+                Log("vk: pipeline cache config changed (%s -> %s) - keeping the blob, the driver validates it on load", old.c_str(), key.c_str());
             mkdir("shadercache", 0755);
             if (FILE* kf = fopen("shadercache/pipelines.cfg", "w")) { fputs(key.c_str(), kf); fclose(kf); }
             if (FILE* mf = fopen("shadercache/pipelines.loading", "w")) fclose(mf);
