@@ -2231,7 +2231,7 @@ void RendererInit()
         availRam = uint64_t(os_proc_available_memory());
 #endif
         const int poolMul = availRam >= 4ull * 1024 * 1024 * 1024 ? 4 : 1;
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96 * 8192 * poolMul }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 * poolMul } };
+        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, uint32_t(96 * 8192 * poolMul) }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, uint32_t(1024 * poolMul) } };
         VkDescriptorPoolCreateInfo dp{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dp.maxSets = 8192 * poolMul;
         dp.poolSizeCount = 2;
