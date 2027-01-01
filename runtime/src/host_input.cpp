@@ -74,7 +74,7 @@ static id Bo3MetalLayerFrom(id collection)   // (a window / scene set -> first C
 // true once the layer is tuned + the display link attached (or nothing more to try)
 static bool IosPromoteMetalLayer(int tryNo)
 {
-    id app = ((id(*)(id, SEL))objc_msgSend)(objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+    id app = ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
     if (!app) return true;   // (no UIKit: nothing to promote)
     id layer = Bo3MetalLayerFrom(((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes")));
     if (!layer) layer = Bo3MetalLayerFrom(((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")));
@@ -93,8 +93,8 @@ static bool IosPromoteMetalLayer(int tryNo)
         class_addMethod(targetCls, sel_registerName("tick:"), (IMP)Bo3HzTick, "v@:@");
         objc_registerClassPair(targetCls);
     }
-    id target = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)(targetCls, sel_registerName("alloc")), sel_registerName("init"));
-    id dl = ((id(*)(id, SEL, id, SEL))objc_msgSend)(dlCls, sel_registerName("displayLinkWithTarget:selector:"), target, sel_registerName("tick:"));
+    id target = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)((id)targetCls, sel_registerName("alloc")), sel_registerName("init"));
+    id dl = ((id(*)(id, SEL, id, SEL))objc_msgSend)((id)dlCls, sel_registerName("displayLinkWithTarget:selector:"), target, sel_registerName("tick:"));
     if (!dl) return true;
     Bo3FrameRateRange range{ 120.f, 120.f, 120.f };
     if (((BOOL(*)(id, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFrameRateRange:")))
@@ -102,7 +102,7 @@ static bool IosPromoteMetalLayer(int tryNo)
     else if (((BOOL(*)(id, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFramesPerSecond:")))
         ((void(*)(id, SEL, int))objc_msgSend)(dl, sel_registerName("setPreferredFramesPerSecond:"), 120);
     ((void(*)(id, SEL, char))objc_msgSend)(dl, sel_registerName("setPaused:"), 0);
-    id rl = ((id(*)(id, SEL))objc_msgSend)(objc_getClass("NSRunLoop"), sel_registerName("mainRunLoop"));
+    id rl = ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("NSRunLoop"), sel_registerName("mainRunLoop"));
     void* fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW);
     id modes = fnd ? *(id*)dlsym(fnd, "NSRunLoopCommonModes") : nil;
     if (rl && modes) ((void(*)(id, SEL, id, id))objc_msgSend)(dl, sel_registerName("addToRunLoop:forMode:"), rl, modes);

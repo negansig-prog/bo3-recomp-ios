@@ -411,10 +411,10 @@ static std::string s_mtlArchivePath;
 static void MtlArchiveSerialize()
 {
     if (!s_mtlArchive || s_mtlArchivePath.empty()) return;
-    id url = ((id(*)(id, SEL, const char*))objc_msgSend)(objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
+    id url = ((id(*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
     if (!url) return;
     void* err = nil;
-    if (!((BOOL(*)(id, SEL, id, void**))objc_msgSend)(s_mtlArchive, sel_registerName("serializeToURL:error:"), url, &err))
+    if (!((BOOL(*)(id, SEL, id, void**))objc_msgSend)((id)s_mtlArchive, sel_registerName("serializeToURL:error:"), url, &err))
         LogWarn("vk: MTLBinaryArchive serialize failed");
 }
 static void MtlArchiveInit()
@@ -432,11 +432,11 @@ static void MtlArchiveInit()
     struct stat st;
     id url = nil;
     if (stat(s_mtlArchivePath.c_str(), &st) == 0)
-        url = ((id(*)(id, SEL, const char*))objc_msgSend)(objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
-    id desc = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)(descCls, sel_registerName("alloc")), sel_registerName("init"));
+        url = ((id(*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
+    id desc = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)((id)descCls, sel_registerName("alloc")), sel_registerName("init"));
     if (url) ((void(*)(id, SEL, id))objc_msgSend)(desc, sel_registerName("setUrl:"), url);
     void* err = nil;
-    s_mtlArchive = ((void*(*)(id, SEL, id, void**))objc_msgSend)(dev, sel_registerName("newBinaryArchiveWithDescriptor:error:"), desc, &err);
+    s_mtlArchive = ((void*(*)(id, SEL, id, void**))objc_msgSend)((id)dev, sel_registerName("newBinaryArchiveWithDescriptor:error:"), desc, &err);
     if (s_mtlArchive) Log("vk: MTLBinaryArchive %s (%s)", url ? "opened" : "created", s_mtlArchivePath.c_str());
     else LogWarn("vk: MTLBinaryArchive unavailable");
 }
