@@ -53,7 +53,7 @@ static id Bo3FindMetalLayerDeep(id view, int depth)
 {
     if (!view || depth > 6) return nil;
     id layer = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
-    if (layer && object_isKindOfClass(layer, objc_getClass("CAMetalLayer"))) return layer;
+    if (layer && ((BOOL(*)(id, SEL, Class))objc_msgSend)(layer, sel_registerName("isKindOfClass:"), objc_getClass("CAMetalLayer"))) return layer;
     id subs = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
     if (!subs) return nil;
     id en = ((id(*)(id, SEL))objc_msgSend)(subs, sel_registerName("objectEnumerator"));
@@ -79,9 +79,9 @@ static bool IosPromoteMetalLayer(int tryNo)
     id layer = Bo3MetalLayerFrom(((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes")));
     if (!layer) layer = Bo3MetalLayerFrom(((id(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")));
     if (!layer) return false;   // (SDL's view is not in the hierarchy yet: retry)
-    if (((BOOL(*)(id, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setMaximumDrawableCount:")))
+    if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setMaximumDrawableCount:")))
         ((void(*)(id, SEL, long))objc_msgSend)(layer, sel_registerName("setMaximumDrawableCount:"), 3);
-    if (((BOOL(*)(id, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setPresentsWithTransaction:")))
+    if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setPresentsWithTransaction:")))
         ((void(*)(id, SEL, char))objc_msgSend)(layer, sel_registerName("setPresentsWithTransaction:"), 0);
     Class dlCls = objc_getClass("CADisplayLink");
     Class base = objc_getClass("NSObject");
@@ -97,9 +97,9 @@ static bool IosPromoteMetalLayer(int tryNo)
     id dl = ((id(*)(id, SEL, id, SEL))objc_msgSend)((id)dlCls, sel_registerName("displayLinkWithTarget:selector:"), target, sel_registerName("tick:"));
     if (!dl) return true;
     Bo3FrameRateRange range{ 120.f, 120.f, 120.f };
-    if (((BOOL(*)(id, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFrameRateRange:")))
+    if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFrameRateRange:")))
         ((void(*)(id, SEL, Bo3FrameRateRange))objc_msgSend)(dl, sel_registerName("setPreferredFrameRateRange:"), range);
-    else if (((BOOL(*)(id, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFramesPerSecond:")))
+    else if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFramesPerSecond:")))
         ((void(*)(id, SEL, int))objc_msgSend)(dl, sel_registerName("setPreferredFramesPerSecond:"), 120);
     ((void(*)(id, SEL, char))objc_msgSend)(dl, sel_registerName("setPaused:"), 0);
     id rl = ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("NSRunLoop"), sel_registerName("mainRunLoop"));
