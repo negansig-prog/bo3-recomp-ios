@@ -13,6 +13,8 @@
 #endif
 #include <ctime>
 #include <thread>
+#include <atomic>              // overhaul4: async pipeline-cache writer guard
+#include <condition_variable>  // overhaul4
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -419,17 +421,26 @@ void VkSavePipelineCache()
         break;   // wrote less than the buffer: `got` is the exact size
     }
     if (got == 0) return;   // overhaul3: save atomically whenever anything was written (cap > 0); the lastSize dedup could skip a re-save whose content changed at the same size
-    mkdir("shadercache", 0755);
-    if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
-    {
-        bool ok = fwrite(blob.data(), 1, got, f) == got;
-        fclose(f);
-        if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0)
+    // overhaul4: the fwrite of a 16-512 MB blob used to run on the caller (the pipeline / render thread) and stall
+    // it for hundreds of ms. The data is already copied into `blob`, so hand the write to a detached thread; a
+    // single std::atomic<bool> guard keeps exactly one writer alive - a second request while one runs is dropped
+    // (the 30 s PipelineWorker timer re-saves later anyway).
+    static std::atomic<bool> s_saveWriting{ false };
+    if (s_saveWriting.exchange(true)) return;
+    std::thread([blob = std::move(blob), got, r2]() {
+        mkdir("shadercache", 0755);
+        if (FILE* f = fopen("shadercache/pipelines.bin.tmp", "wb"))
         {
-            Log("vk: pipeline cache saved (%zu KiB%s)", got / 1024, r2 == VK_INCOMPLETE ? ", partial - the driver hit its limit" : "");
-            CuratedUploadMaybe();
+            bool ok = fwrite(blob.data(), 1, got, f) == got;
+            fclose(f);
+            if (ok && rename("shadercache/pipelines.bin.tmp", "shadercache/pipelines.bin") == 0)
+            {
+                Log("vk: pipeline cache saved (%zu KiB%s)", got / 1024, r2 == VK_INCOMPLETE ? ", partial - the driver hit its limit" : "");
+                CuratedUploadMaybe();
+            }
         }
-    }
+        s_saveWriting = false;
+    }).detach();
 }
 
 // Copy mode: GPU memory of its own for guest physical memory (no sharing possible), mapped for the
@@ -1920,10 +1931,37 @@ void VkCmdBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* di)
                          uint32_t(mb.size()), mb.data(), uint32_t(bb.size()), bb.data(), uint32_t(ib.size()), ib.data());
 }
 
+// overhaul4: precise-mask barrier for the swapchain / EDRAM resolve-present lifecycle (the two transitions every
+// presented frame goes through). UNDEFINED -> TRANSFER_DST needs no source synchronization (the contents are
+// undefined) and TRANSFER_DST -> PRESENT_SRC needs no destination access (the presentation engine reads it, not a
+// pipeline stage); the narrow masks let the tiler overlap unrelated passes instead of draining ALL_COMMANDS twice
+// per frame. Used by VkTransition for these layouts and called directly from the present path (renderer.cpp).
+void VkTransitionNarrow(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to)
+{
+    g_vkBarrierCount++;
+    VkImageMemoryBarrier2 b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    LayoutScope(from, true, b.srcStageMask, b.srcAccessMask);
+    LayoutScope(to, false, b.dstStageMask, b.dstAccessMask);
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = { aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+    VkDependencyInfo di{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &b;
+    VkCmdBarrier2(cmd, &di);
+}
+
 void VkTransition(VkCommandBuffer cmd, VkImageObj& img, VkImageLayout to)
 {
     if (img.layout == to) return;
-    VkTransitionRaw(cmd, img.image, img.aspect, img.layout, to);
+    // overhaul4: the resolve / present lifecycle transitions use the narrow masks (see VkTransitionNarrow)
+    if (to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || to == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+        img.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || img.layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+        VkTransitionNarrow(cmd, img.image, img.aspect, img.layout, to);
+    else
+        VkTransitionRaw(cmd, img.image, img.aspect, img.layout, to);
     img.layout = to;
 }
 

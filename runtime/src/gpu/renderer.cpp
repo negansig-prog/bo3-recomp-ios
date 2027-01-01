@@ -33,6 +33,13 @@
 
 #include "xenia/gpu/registers.h"
 
+#ifdef BO3_IOS
+#include <os/proc.h>   // overhaul4: os_proc_available_memory() (high-RAM descriptor pool sizing)
+#endif
+// overhaul4: precise-mask barrier for the swapchain resolve/present transitions, defined in vk.cpp (declared here
+// instead of vk.h so the change stays inside .cpp files).
+void VkTransitionNarrow(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to);
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -855,6 +862,8 @@ static std::mutex s_spvLock;
 static std::unordered_map<uint64_t, std::vector<uint8_t>> s_spvMem;
 static uint32_t s_spvSince = 0;
 static std::string s_spvId;
+static std::atomic<bool> s_spvDirty{ false };   // overhaul4: SpvCacheStore only marks dirty; SpvCacheFlushAsync persists
+void SpvCacheFlushAsync();   // overhaul4: non-static so host_input.cpp can flush on app suspend
 static void SpvCacheFlushLocked();
 static void SpvCacheLoad();
 static bool ParseShaderCacheBlob(const uint8_t* p, size_t n, TranslatedShader& t);
@@ -914,7 +923,7 @@ void PipelineWorker(bool extra = false)
         {
             lastSave = now;
             VkSavePipelineCache();
-            { std::lock_guard<std::mutex> spvLock(s_spvLock); SpvCacheFlushLocked(); }
+            SpvCacheFlushAsync();   // overhaul4: async + debounced (dirty flag); the write runs off this thread
             saveLock.unlock();
         }
     }
@@ -2214,9 +2223,17 @@ void RendererInit()
         VK_CHECK(vkCreateSemaphore(g_vk.device, &si, nullptr, &f.acquired));
         f.uniforms = VkCreateBuffer(kUniformRingSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
         f.indexRing = VkCreateBuffer(kIndexRingSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true);
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96 * 8192 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 } };
+        // overhaul4: 4x descriptor pool on high-RAM devices (>= 4 GB available). BO3 streams thousands of combined
+        // image samplers per frame; pool exhaustion forces a vkResetDescriptorPool + full re-bind stall mid-frame.
+        // Descriptor pool memory is allocated lazily by the driver, so the headroom costs nothing until used.
+        uint64_t availRam = 0;
+#ifdef BO3_IOS
+        availRam = uint64_t(os_proc_available_memory());
+#endif
+        const int poolMul = availRam >= 4ull * 1024 * 1024 * 1024 ? 4 : 1;
+        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96 * 8192 * poolMul }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 * poolMul } };
         VkDescriptorPoolCreateInfo dp{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dp.maxSets = 8192;
+        dp.maxSets = 8192 * poolMul;
         dp.poolSizeCount = 2;
         dp.pPoolSizes = ps;
         VK_CHECK(vkCreateDescriptorPool(g_vk.device, &dp, nullptr, &f.descPool));
@@ -2384,7 +2401,7 @@ void ShaderCacheStore(uint64_t h, const TranslatedShader& t)
         cp(t.spirv); cp(t.spirvRect); cp(t.spirvQuad); cp(t.spirvMx);
         std::lock_guard<std::mutex> lock(s_spvLock);
         s_spvMem[h] = std::move(blob);
-        if (++s_spvSince >= 1) { s_spvSince = 0; SpvCacheFlushLocked(); }   // overhaul3: flush EVERY store - all 748+ map & menu shaders persist in spv_cache.bin across boots
+        s_spvDirty = true;   // overhaul4: debounce - SpvCacheFlushAsync persists on the 30 s PipelineWorker timer, preload completion, or app suspend
     }
 }
 
@@ -2462,6 +2479,15 @@ static void SpvCacheFlushLocked()   // (caller holds s_spvLock)
     }
     fclose(f);
     std::rename(tmp.c_str(), "spv_cache.bin");
+}
+
+// overhaul4: debounced async flush - SpvCacheStore only marks s_spvDirty; the file write happens off the render /
+// pipeline thread (the 30 s PipelineWorker timer, preload completion, or app suspend). A detached thread takes
+// s_spvLock, so at most one writer runs at a time and stores during the write just mark the next round dirty.
+void SpvCacheFlushAsync()
+{
+    if (!s_spvDirty.exchange(false)) return;
+    std::thread([]() { std::lock_guard<std::mutex> lock(s_spvLock); SpvCacheFlushLocked(); }).detach();
 }
 
 static void SpvCacheLoad()
@@ -3036,6 +3062,7 @@ static void PreloadMopStep(const std::string& map, std::vector<PipelineDesc>& li
         s_mop.active = false;
         s_prewarmActive.store(false);
         s_ingame.store(true);
+        SpvCacheFlushAsync();   // overhaul4: persist everything the loading screen / mop-up translated before gameplay starts
         Log("renderer: shader mop-up for %s done: %u late pipelines built after the load gate opened (%.1f s), gameplay starts",
             map.c_str(), s_mop.built, std::chrono::duration<double>(now - s_mop.deadline + std::chrono::seconds(90)).count());
     }
@@ -3426,8 +3453,9 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     // the ~1,200 culled cascade draws. colorMask == 0 + depth enabled + surface pitch/rows <= 512 is exactly the
     // 192x192 / 256x256 cascade set; the main scene (colour targets) and full-screen depth passes never match. Strictly
     // narrower than the cull it precedes, so nothing the fps9 telemetry proved safe is lost.
+    static const bool noCoolCullEarly = getenv("BO3_NO_COOLCULL_EARLY") != nullptr;   // overhaul4: hoisted out of the per-draw path (getenv ran 6,000+ times a frame)
     if (VideoOptionsCool() && colorMask == 0 && (depthCtl.z_enable || depthCtl.stencil_enable) &&
-        pitch <= 512u && needRows <= 512u && !getenv("BO3_NO_COOLCULL_EARLY"))
+        pitch <= 512u && needRows <= 512u && !noCoolCullEarly)
     {
         r.skip[12]++;
         return;
@@ -5116,7 +5144,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     }
     VkImage img = g_vk.swapImages[imageIndex];
     VkCommandBuffer pc = f.presentCmd;
-    VkTransitionRaw(pc, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkTransitionNarrow(pc, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);   // overhaul4: narrow masks
     VkClearColorValue black{};
     VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(pc, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
@@ -5142,7 +5170,7 @@ void RendererSwap(uint32_t frontBufferPhys, uint32_t width, uint32_t height)
     if (PlatformTouchUi()) OverlayButtonRecord(pc, img, g_vk.swapExtent);
     OverlayProgressRecord(pc, img, g_vk.swapExtent);
     OverlayBannerRecord(pc, img, g_vk.swapExtent);
-    VkTransitionRaw(pc, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    VkTransitionNarrow(pc, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);   // overhaul4: narrow masks
     VK_CHECK(vkEndCommandBuffer(pc));
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };

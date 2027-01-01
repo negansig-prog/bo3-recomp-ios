@@ -282,7 +282,13 @@ void ExecuteSyncOp(uint32_t op, uint32_t count, DF&& D, uint32_t p)
             }
             else v = ReadReg(addr);
             if (Compare(info, v & mask, ref)) break;
-            if (spins > 64) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            // overhaul4: escalating backoff after 64 spins (50us -> 150us -> 300us) instead of a flat 100us sleep:
+            // short waits finish sooner, long waits stop hammering the GPU bridge.
+            if (spins > 64)
+            {
+                const uint32_t us = spins < 128 ? 50u : spins < 256 ? 150u : 300u;
+                std::this_thread::sleep_for(std::chrono::microseconds(us));
+            }
             if (spins == 200000) LogWarn("gpu: WAIT_REG_MEM stuck on %s 0x%X (value 0x%X, ref 0x%X, func %u)",
                                          (info & 0x10) ? "mem" : "reg", addr, v & mask, ref, info & 7);
         }

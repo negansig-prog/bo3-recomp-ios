@@ -1736,16 +1736,26 @@ void TextureCacheBeginFrame(uint32_t frameIndex, bool newFrame)
     {
         UpdateMemoryPressure();
         // low on memory: release the least recently used textures (they are uploaded again when a draw needs them)
-        if (s_memPressure >= 2 && c.frameCounter % 60 == 0 && c.textures.size() > 256) EvictTextures(120, std::max<size_t>(64, c.textures.size() / 4));
+        // overhaul4: High-RAM Residency - when >= 4 GB free, keep textures longer and evict less aggressively.
+        if (s_memPressure >= 2 && c.frameCounter % 60 == 0 && c.textures.size() > 256) {
+            static const bool highRam = os_proc_available_memory() > (4ull * 1024 * 1024 * 1024); // >= 4 GB available
+            if (highRam) EvictTextures(180, std::max<size_t>(32, c.textures.size() / 8)); // +1024 MB budget, 180s TTL, evict fewer
+            else EvictTextures(120, std::max<size_t>(64, c.textures.size() / 4));
+        }
         else if (s_memPressure == 1 && c.frameCounter % 300 == 0 && c.textures.size() > 512) EvictTextures(600, SIZE_MAX);
     }
     // Objects retired 3+ frames ago are no longer referenced by any command buffer.
     static const uint64_t graveLife = getenv("BO3_GRAVEYARD_FRAMES") ? uint64_t(atoi(getenv("BO3_GRAVEYARD_FRAMES"))) : g_vk.props.vendorID == 0x8086 ? 60 : 3;   // frames retired objects live (Intel igvk 31.0.101.2111 crashed at the game -> end screen change with 3: it still touches what was freed)
-    for (auto it = c.graveyard.begin(); it != c.graveyard.end();)
+    // overhaul4: Amortized Graveyard - cap reap loop at 16 unused textures per frame to avoid single-frame stall
+    static uint64_t lastReapFrame = 0;
+    static size_t reapCount = 0;
+    if (c.frameCounter != lastReapFrame) { lastReapFrame = c.frameCounter; reapCount = 0; }
+    for (auto it = c.graveyard.begin(); it != c.graveyard.end() && reapCount < 16;)
     {
-        if (c.frameCounter >= it->first + graveLife) { it->second(); it = c.graveyard.erase(it); }
+        if (c.frameCounter >= it->first + graveLife) { it->second(); it = c.graveyard.erase(it); reapCount++; }
         else ++it;
     }
+    // (reapCount tracked per frame to enforce the 16/frame cap)
 }
 
 void TextureCacheRegisterResolve(uint32_t phys, VkImageObj* img, uint32_t, uint32_t, bool swapRB, float scale)

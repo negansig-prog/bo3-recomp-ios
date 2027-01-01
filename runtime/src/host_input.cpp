@@ -671,6 +671,14 @@ void DvarSet(double t)
                 items.push_back({ 0x3425A79Eu, 0, 0.0f });   // r_dof_downsample
                 items.push_back({ 0x32B8B7E1u, 0, 0.0f });   // r_skipDecals
             }
+            else if (g_lodTouched.load())
+            {
+                // overhaul4: the Options panel toggle (HostInputSetLodScale) used to drop every dvar override -
+                // including the two verified LOD biases - so a map load reset r_lodBiasRigid / r_lodBiasSkinned
+                // and they never came back. Keep them at 8 (the fps9-verified values) on the apply cadence.
+                items.push_back({ 0x7C6FEEA1u, 0, 8.0f });   // r_lodBiasRigid (verified)
+                items.push_back({ 0xA9507E8Cu, 0, 8.0f });   // r_lodBiasSkinned (verified)
+            }
         }
         for (const char* q = e; *q;)
         {
@@ -956,6 +964,10 @@ void HostInputSetMouseSens(float sens) { s_sens = std::max(0.05f, sens); }
 void HostInputSetMouseRatio(float ratio) { s_yawRatio = std::clamp(ratio, 0.25f, 4.0f); }
 void HostInputNeutral() { InputSetPad(HostPadState{}); }
 
+// overhaul4: shader-cache persistence hooks (defined in renderer.cpp / vk.cpp; declared here to avoid header edits)
+void SpvCacheFlushAsync();
+void VkSavePipelineCache();
+
 void HostInputEvent(const SDL_Event& e)
 {
     switch (e.type)
@@ -966,6 +978,12 @@ void HostInputEvent(const SDL_Event& e)
         break;
     case SDL_EVENT_MOUSE_MOTION:
         if (e.motion.which != SDL_TOUCH_MOUSEID && (e.motion.xrel != 0 || e.motion.yrel != 0)) s_eventActivity = true;
+        break;
+    case SDL_EVENT_WILL_ENTER_BACKGROUND: case SDL_EVENT_DID_ENTER_BACKGROUND: case SDL_EVENT_TERMINATING:
+        // overhaul4: iOS gives ~5 s after WILL_ENTER_BACKGROUND before SIGKILL - persist both shader caches now
+        // (main.cpp saves the pipeline cache here too; the atomic guard in vk.cpp makes the double call safe)
+        SpvCacheFlushAsync();
+        VkSavePipelineCache();
         break;
     default: break;
     }
