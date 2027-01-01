@@ -2860,6 +2860,14 @@ static void CommunityRelated(const PipelineDesc& d)
 
 }   // namespace
 
+// overhaul4: global entry point for the debounced spv_cache flush - host_input.cpp calls this on app suspend.
+// (The machinery above - s_spvDirty, s_spvLock, SpvCacheFlushLocked, SpvCacheFlushAsync - lives in the anonymous
+// namespace above, so it is not visible across translation units; this one trampoline exposes exactly that.)
+void SpvCacheFlushPersist()
+{
+    SpvCacheFlushAsync();   // resolves to the anonymous-namespace entity via the implicit using-directive
+}
+
 static std::atomic<bool> s_prewarmDone{ false };   // the general pre-build of the mode's pipelines has finished (or has nothing to do)
 
 void PrewarmStep()

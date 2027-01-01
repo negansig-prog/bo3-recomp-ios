@@ -965,7 +965,7 @@ void HostInputSetMouseRatio(float ratio) { s_yawRatio = std::clamp(ratio, 0.25f,
 void HostInputNeutral() { InputSetPad(HostPadState{}); }
 
 // overhaul4: shader-cache persistence hooks (defined in renderer.cpp / vk.cpp; declared here to avoid header edits)
-void SpvCacheFlushAsync();
+void SpvCacheFlushPersist();   // overhaul4: global trampoline in renderer.cpp (the real flush lives in an anonymous namespace)
 void VkSavePipelineCache();
 
 void HostInputEvent(const SDL_Event& e)
@@ -982,7 +982,7 @@ void HostInputEvent(const SDL_Event& e)
     case SDL_EVENT_WILL_ENTER_BACKGROUND: case SDL_EVENT_DID_ENTER_BACKGROUND: case SDL_EVENT_TERMINATING:
         // overhaul4: iOS gives ~5 s after WILL_ENTER_BACKGROUND before SIGKILL - persist both shader caches now
         // (main.cpp saves the pipeline cache here too; the atomic guard in vk.cpp makes the double call safe)
-        SpvCacheFlushAsync();
+        SpvCacheFlushPersist();
         VkSavePipelineCache();
         break;
     default: break;
