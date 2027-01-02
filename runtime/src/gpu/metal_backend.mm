@@ -78,7 +78,7 @@ namespace
                 mtl.maximumDrawableCount = 3;              // triple buffering
                 mtl.presentsWithTransaction = NO;          // present straight at the display's cadence
                 mtl.pixelFormat = MTLPixelFormatBGRA8Unorm;
-                g_layerObj = (void*)mtl;
+                g_layerObj = (__bridge void*)mtl;
                 if (!g_drawables) g_drawables = dispatch_semaphore_create(3);   // 3 frames in flight
                 Log("metal: CAMetalLayer attached (maximumDrawableCount 3, presentsWithTransaction NO, BGRA8Unorm, 3-drawable semaphore)");
                 return;
@@ -189,7 +189,7 @@ namespace
     }
 }   // namespace
 
-void* DeviceObj() { return (void*)g_device; }
+void* DeviceObj() { return (__bridge void*)g_device; }
 bool Ready() { return g_device != nil; }
 
 bool Init()
@@ -238,12 +238,12 @@ void BuildPipelineMirror(uint64_t vs, uint64_t ps)
 #if TARGET_OS_IPHONE
     @autoreleasepool {
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = [(id<MTLLibrary>)vlib newFunctionWithName:@"main"];
-        d.fragmentFunction = [(id<MTLLibrary>)plib newFunctionWithName:@"main"];
+        d.vertexFunction = [(__bridge id<MTLLibrary>)vlib newFunctionWithName:@"main"];
+        d.fragmentFunction = [(__bridge id<MTLLibrary>)plib newFunctionWithName:@"main"];
         d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;   // Xenos EDRAM depth -> D32S8
         d.binaryArchives = @[g_archive];   // Apple's driver caches the raw machine code on disk
-        MTLRenderPipelineState* st = nil;
+        id<MTLRenderPipelineState> st = nil;
         NSError* err = nil;
         MTLRenderPipelineReflection* refl = nil;
         if ([g_device respondsToSelector:@selector(newRenderPipelineStateWithDescriptor:options:reflection:error:)])

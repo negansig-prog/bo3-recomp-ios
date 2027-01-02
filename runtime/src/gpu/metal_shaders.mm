@@ -70,7 +70,7 @@ namespace
             void* lib = nullptr;
 #if TARGET_OS_IPHONE
             @autoreleasepool {
-                id<MTLDevice> dev = (id<MTLDevice>)DeviceObj();
+                id<MTLDevice> dev = (__bridge id<MTLDevice>)DeviceObj();
                 NSString* src = [NSString stringWithUTF8String:j.msl.c_str()];
                 if (dev && src)
                 {
@@ -107,8 +107,9 @@ bool TranslateSpvToMsl(const std::vector<uint32_t>& spv, bool isPixel, std::stri
         spirv_cross::CompilerMSL comp(spv.data(), spv.size());
         auto opts = comp.get_msl_options();
         opts.platform = spirv_cross::CompilerMSL::Options::Platform::iOS;
+        // MSL 2.4 lives in Options::msl_version; set_msl_version() is an MSLOptions member, not on CompilerMSL
+        opts.msl_version = spirv_cross::CompilerMSL::Options::make_msl_version(2, 4);
         comp.set_msl_options(opts);
-        comp.set_msl_version(2, 4);   // MSL 2.4 (the deployment target's floor is iOS 16 / A12-class)
         // push constants / storage buffers / samplers keep SPIRV-Cross's default MSL naming: the
         // Vulkan path stays authoritative, and the MTLBinaryArchive caches machine code per function.
         mslOut = comp.compile();
