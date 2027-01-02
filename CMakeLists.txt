@@ -29,8 +29,9 @@ endif()
 # load/store is a byte-swapped access, which MOVBE does in one instruction. FP contraction stays
 # off so float results match the PowerPC instructions. -DBO3_MARCH=sandybridge for older CPUs.
 if(IOS)
-    # iPhone (A12 and newer: ARMv8.3)
-    set(BO3_MARCH "armv8.2-a" CACHE STRING "-march value for the recompiled code and the runtime")
+    # iPhone (A12 and newer: ARMv8.3; armv8.6-a adds dotprod/i8mm, and fp16 for half-precision paths -
+    # the Apple Silicon baseline every supported device has; LTO comes from -flto=thin below)
+    set(BO3_MARCH "armv8.6-a+fp16+dotprod+i8mm" CACHE STRING "-march value for the recompiled code and the runtime")
 elseif(ANDROID)
     # Android ARM64 (Cortex-A76/A55 class: Snapdragon 7xx/8xx)
     set(BO3_MARCH "armv8.2-a" CACHE STRING "-march value for the recompiled code and the runtime")
@@ -54,6 +55,11 @@ function(bo3_add_recomp_lib target ppc_dir)
     endif()
     add_library(${target} STATIC ${RECOMP_SOURCES})
     target_include_directories(${target} PUBLIC ${ppc_dir} ${SIMDE_INCLUDE})
+    if(IOS)
+        # metal-full-v1: -O3 + Apple Silicon ThinLTO on the recompiled guest code. -ffp-contract=off
+        # stays and -ffast-math is NOT added: PowerPC float results must stay exact.
+        target_compile_options(${target} PRIVATE -O3 -flto=thin)
+    endif()
     target_compile_options(${target} PRIVATE
         -march=${BO3_MARCH}
         -ffp-contract=off
@@ -253,6 +259,30 @@ function(bo3_add_game target lib kind)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/assets.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/shaderbase/shaderbase_${kind}.pack)
     endif()
     target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/volk/volk.c)
+    if(IOS)
+        # metal-full-v1: direct native Metal backend + SPIRV-Cross (-> MSL 2.4). New sources only -
+        # no ppc/*.cpp or shared header changes, so no ppc_recomp rebuild beyond the -O3/-flto=thin flags.
+        set(SC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/spirv-cross)
+        if(NOT EXISTS ${SC_DIR}/spirv_reflect.cpp)
+            message(WARNING "spirv_reflect.cpp missing from thirdparty/spirv-cross - building without it")
+        endif()
+        set(SC_SOURCES ${SC_DIR}/spirv_cross.cpp ${SC_DIR}/spirv_parser.cpp
+                       ${SC_DIR}/spirv_cross_parsed_ir.cpp ${SC_DIR}/spirv_cfg.cpp
+                       ${SC_DIR}/spirv_glsl.cpp ${SC_DIR}/spirv_msl.cpp
+                       ${SC_DIR}/spirv_reflect.cpp)
+        target_sources(${target} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/metal_backend.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/metal_shaders.mm
+            ${SC_SOURCES})
+        target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/spirv-cross)
+        # SPIRV-Cross is a standalone vendored copy: it needs its own spirv.hpp / GLSL.std.450.h, and
+        # must be built with exceptions (its translate errors throw) while the game stays -fno-exceptions-free.
+        set_source_files_properties(${SC_SOURCES} PROPERTIES COMPILE_FLAGS "-fexceptions")
+        # ARC only on the backend (SPIRV-Cross must stay exception-allowed for its translate errors)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/metal_backend.mm
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/gpu/metal_shaders.mm
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    endif()
     target_include_directories(${target} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src
         ${XENONRECOMP_ROOT}/XenonUtils
@@ -269,6 +299,11 @@ function(bo3_add_game target lib kind)
     set(BO3_DEFAULT_SUPABASE_KEY "" CACHE STRING "Supabase publishable key compiled in as the default")
     target_compile_definitions(${target} PRIVATE BO3_DEFAULT_SUPABASE_URL="${BO3_DEFAULT_SUPABASE_URL}" BO3_DEFAULT_SUPABASE_KEY="${BO3_DEFAULT_SUPABASE_KEY}")
     target_compile_options(${target} PRIVATE -march=${BO3_MARCH} -ffp-contract=off -g -Wall -Wno-unused-function -Wno-missing-braces)
+    if(IOS)
+        # metal-full-v1: -O3 + ThinLTO across the runtime (and the LTO link of the recompiled libs)
+        target_compile_options(${target} PRIVATE -O3 -flto=thin)
+        target_link_options(${target} PRIVATE -flto=thin)
+    endif()
     if(WIN32)
         # the recompiled functions are weak aliases: archive members that only define weak symbols are not pulled in
         target_link_libraries(${target} PRIVATE -Wl,--whole-archive ${lib} -Wl,--no-whole-archive)
@@ -338,6 +373,8 @@ if(IOS)
     endforeach()
     # the main thread's stack (the guest's main thread runs on it)
     target_link_options(bo3 PRIVATE -Wl,-stack_size,0x1000000)
+    # metal-full-v1: LTO link of the launcher with the bitcode frameworks
+    target_link_options(bo3 PRIVATE -flto=thin)
     set_target_properties(bo3 PROPERTIES
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/tools/ios/Info.plist.in
         MACOSX_BUNDLE_GUI_IDENTIFIER com.bo3recomp.ios.zombies   # (the id of the first, Zombies-only app: an update keeps its files)

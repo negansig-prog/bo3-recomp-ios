@@ -2,6 +2,9 @@
 #include "../app_icon.h"
 #include "renderer.h"
 #include "shader_translator.h"
+#ifdef __APPLE__
+#include "metal_backend.h"   // metal-full-v1: direct native Metal backend (new header, additive)
+#endif
 #include "../log.h"
 #include "../memory.h"
 #include "../write_watch.h"
@@ -1160,6 +1163,12 @@ void VkInit()
 {
     if (g_vk.device) return;
 #ifdef __APPLE__
+    // metal-full-v1: direct native Metal backend - bring up the device / command queue / CAMetalLayer
+    // (maximumDrawableCount 3, presentsWithTransaction NO, BGRA8Unorm, 3-drawable semaphore for locked
+    // 120 Hz ProMotion), the MTLBinaryArchive (Documents/shadercache/bo3_a20.metallib), the 4-thread
+    // SPIRV-Cross -> MSL worker pool and the coalescing archive writer. Additive + feature-detected:
+    // the Vulkan/MoltenVK path below stays authoritative; nothing here can fail the game.
+    MetalBackend::Init();
     // clean120-v1 (change 5) + clean120-v3: MoltenVK log level - errors only. native720p-v1's pipeline
     // prewarm printed thousands of "[mvk-warn] VK_ERROR_FEATURE_NOT_PRESENT: Metal does not support
     // disabling primitive restart" warnings while creating pipelines. MoltenVK reads MVK_CONFIG_LOG_LEVEL

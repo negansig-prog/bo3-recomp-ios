@@ -12,6 +12,10 @@
 #include "renderer.h"
 #include "adaptive.h"
 #ifdef __APPLE__
+#include "gpu/metal_backend.h"   // metal-full-v1: direct native Metal backend (new header, additive)
+#include <string>                // (std::to_string for the shader-pool keys)
+#endif
+#ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
 #include "../profiler.h"
@@ -916,6 +920,9 @@ void PipelineWorker(bool extra = false)
         // why loading stays USER_INITIATED; the manifest prewarm now covers 100% of pipelines, so mid-game
         // compiles are the odd case - and 4 workers feed the compiler instead of 3.)
         pthread_set_qos_class_self_np(s_prewarmActive.load() || !GameplayTime() || s_pipeJobsPending.load() > 24 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
+        // metal-full-v1: the shader pool's QoS steps down with the same signal (USER_INITIATED while
+        // loading / prewarming, UTILITY during gameplay) - the Metal compiler service runs at the caller's QoS.
+        MetalBackend::SetGameplayMode(!s_prewarmActive.load() && GameplayTime());
 #endif
         ApplyBuildPriority();
         job();
@@ -1307,6 +1314,27 @@ VkPipeline GetPipeline(const PipelineDesc& d)
             VkPipeline p = BuildPipeline(d, vsm, psm);
             e->p.store(p);
             e->state.store(p ? 1 : 2, std::memory_order_release);
+#ifdef __APPLE__
+            // metal-full-v1: mirror the finished pipeline into the MTLBinaryArchive
+            // (Documents/shadercache/bo3_a20.metallib) from this builder thread: the SPIR-V is
+            // translated to MSL 2.4, compiled on the shader pool and attached to a render pipeline
+            // descriptor with binaryArchives - boot #2 then loads raw A20 Pro machine code. The
+            // Vulkan pipeline above stays authoritative; the mirror is additive and feature-detected.
+            if (MetalBackend::Ready())
+            {
+                auto mirror = [vs = d.vs, ps = d.ps] {
+                    auto& vse = *r.shaders[vs];
+                    std::string msl, err;
+                    if (MetalBackend::TranslateSpvToMsl(vse.t.spirv, vse.t.pixel, msl, err))
+                        MetalBackend::CompileLibrary("vs_" + std::to_string(vs), msl);
+                    auto& pse = *r.shaders[ps];
+                    if (MetalBackend::TranslateSpvToMsl(pse.t.spirv, true, msl, err))
+                        MetalBackend::CompileLibrary("ps_" + std::to_string(ps), msl);
+                    MetalBackend::BuildPipelineMirror(vs, ps);
+                };
+                std::thread(mirror).detach();
+            }
+#endif
         };
         static const bool sync = getenv("BO3_SYNC_SHADERS") != nullptr;
         if (sync) job();
@@ -2222,6 +2250,14 @@ namespace { void ShaderCacheInit(); void ShaderWorker(); }
 void RendererInit()
 {
     VkInit();
+#ifdef __APPLE__
+    // metal-full-v1: direct native Metal backend (additive, feature-detected): device + command queue,
+    // CAMetalLayer (maximumDrawableCount 3, presentsWithTransaction NO, BGRA8Unorm, 3-drawable
+    // dispatch semaphore for locked 120 Hz ProMotion), the MTLBinaryArchive
+    // (Documents/shadercache/bo3_a20.metallib), the 4-thread SPIRV-Cross -> MSL worker pool and the
+    // coalescing archive writer. Never fails the game: without Metal it stays dark.
+    MetalBackend::Init();
+#endif
     for (auto& f : r.frames)
     {
         VkCommandPoolCreateInfo pi{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -3169,6 +3205,7 @@ static void PreloadMopStep(const std::string& map, std::vector<PipelineDesc>& li
         s_prewarmActive.store(false);
         s_ingame.store(true);
         SpvCacheFlushAsync();   // overhaul4: persist everything the loading screen / mop-up translated before gameplay starts
+        MetalBackend::SaveCaches();   // metal-full-v1: persist bo3_a20.metallib off-thread (coalescing, zero disk I/O on t0)
         Log("renderer: shader mop-up for %s done: %u late pipelines built after the load gate opened (%.1f s), gameplay starts",
             map.c_str(), s_mop.built, std::chrono::duration<double>(now - s_mop.deadline + std::chrono::seconds(90)).count());
     }
