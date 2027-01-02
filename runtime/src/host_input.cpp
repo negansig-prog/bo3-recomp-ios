@@ -46,14 +46,28 @@ std::string ConfigValue(const char* key);   // xam.cpp
 #include <objc/runtime.h>
 #include <objc/message.h>
 
+// clean120-v2: fixes the startup crash -[UIWindowScene layer]: unrecognized selector. IosPromoteMetalLayer
+// walks UIApplication.connectedScenes and each element is a UIWindowScene: it is NOT a UIView, so it
+// responds to neither -layer nor -subviews, and the unconditional objc_msgSend below was sending "layer"
+// straight at it (launch crash on the first scene, before SDL's view was ever reachable). Both selectors
+// are now feature-detected with respondsToSelector:, and when the object responds to -windows (UIWindowScene
+// does; UIWindow does not) its window ARRAY is walked instead of asking the scene for a layer.
 static id Bo3FindMetalLayerDeep(id view, int depth)
 {
     if (!view || depth > 6) return nil;
-    id layer = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
-    if (layer && ((BOOL(*)(id, SEL, Class))objc_msgSend)(layer, sel_registerName("isKindOfClass:"), objc_getClass("CAMetalLayer"))) return layer;
-    id subs = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
-    if (!subs) return nil;
-    id en = ((id(*)(id, SEL))objc_msgSend)(subs, sel_registerName("objectEnumerator"));
+    if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), sel_registerName("layer")))
+    {
+        id layer = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
+        if (layer && ((BOOL(*)(id, SEL, Class))objc_msgSend)(layer, sel_registerName("isKindOfClass:"), objc_getClass("CAMetalLayer"))) return layer;
+    }
+    // clean120-v2: a scene object carries no layer / subviews of its own - descend through its windows
+    id kids = nil;
+    if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), sel_registerName("windows")))
+        kids = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("windows"));
+    else if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), sel_registerName("subviews")))
+        kids = ((id(*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+    if (!kids) return nil;
+    id en = ((id(*)(id, SEL))objc_msgSend)(kids, sel_registerName("objectEnumerator"));
     while (id sub = ((id(*)(id, SEL))objc_msgSend)(en, sel_registerName("nextObject")))
         if (id found = Bo3FindMetalLayerDeep(sub, depth + 1)) return found;
     return nil;
