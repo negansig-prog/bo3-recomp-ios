@@ -26,6 +26,19 @@
 #include <pthread/qos.h>   // native720p-v1 (Pillar 3.4): QOS_CLASS_UTILITY pipeline-cache writer
 #include <objc/runtime.h>   // native720p-v1 (Pillar 3.1): MTLBinaryArchive via the Objective-C runtime
 #include <objc/message.h>
+// clean120-v3: @autoreleasepool is Objective-C++ syntax and vk.cpp compiles as plain C++, so the
+// autorelease pool is managed through the C runtime API (libobjc exports these unconditionally on
+// Apple platforms). Bo3AutoreleasePool pops on scope exit - including the early returns inside the
+// serialize / init blocks - exactly like @autoreleasepool would.
+extern "C" {
+id objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(id);
+}
+struct Bo3AutoreleasePool {
+    id token;
+    Bo3AutoreleasePool() : token(objc_autoreleasePoolPush()) {}
+    ~Bo3AutoreleasePool() { objc_autoreleasePoolPop(token); }
+};
 #endif
 #ifdef __ANDROID__
 #include <adrenotools/driver.h>
@@ -411,11 +424,26 @@ static std::string s_mtlArchivePath;
 static void MtlArchiveSerialize()
 {
     if (!s_mtlArchive || s_mtlArchivePath.empty()) return;
-    id url = ((id(*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
-    if (!url) return;
-    void* err = nil;
-    if (!((BOOL(*)(id, SEL, id, void**))objc_msgSend)((id)s_mtlArchive, sel_registerName("serializeToURL:error:"), url, &err))
-        LogWarn("vk: MTLBinaryArchive serialize failed");
+    // clean120-v3: this ran on the pipecache-write thread ~0.1 ms after "vk: pipeline cache saved" and
+    // crashed with signal 11 at host address 0x74617669727038 - the ASCII bytes "8privat" of the path
+    // itself ("/private/var/..." from getcwd) reinterpreted as a pointer. Root cause: +[NSURL
+    // fileURLWithPath:] takes an NSString, and the old code handed it s_mtlArchivePath.c_str() - a raw
+    // const char*. NSURL read the C string bytes as an NSString object (its isa = "/privat...") and
+    // died dispatching on that "class". Fix per the audit: the path is copied by value into an owning
+    // std::string, converted to a real NSString with +stringWithUTF8String:, every Objective-C step is
+    // nil-checked, the error slot is an initialized NSError* passed by address, and the whole block runs
+    // inside an @autoreleasepool (no autoreleased object may outlive the writer-thread iteration).
+    const std::string path = s_mtlArchivePath;   // (owning copy - never a .c_str() of a temporary)
+    { Bo3AutoreleasePool bo3_pool;
+        id nsstr = ((id(*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), path.c_str());
+        if (!nsstr) return;
+        id url = ((id(*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), nsstr);
+        if (!url) return;
+        if (!((BOOL(*)(id, SEL, SEL))objc_msgSend)((id)s_mtlArchive, sel_registerName("respondsToSelector:"), sel_registerName("serializeToURL:error:"))) return;
+        id err = nil;   // (initialized NSError* - never a raw / uninitialized pointer)
+        if (!((BOOL(*)(id, SEL, id, void**))objc_msgSend)((id)s_mtlArchive, sel_registerName("serializeToURL:error:"), url, (void**)&err))
+            LogWarn("vk: MTLBinaryArchive serialize failed");
+    }
 }
 static void MtlArchiveInit()
 {
@@ -427,17 +455,29 @@ static void MtlArchiveInit()
     Class descCls = objc_getClass("MTLBinaryArchiveDescriptor");
     if (!dev || !descCls) return;
     char cwd[1024];
-    s_mtlArchivePath = getcwd(cwd, sizeof(cwd)) ? std::string(cwd) + "/shadercache/bo3_a20.metallib" : std::string("shadercache/bo3_a20.metallib");
+    // clean120-v3: owning copy of the path (the global stays as the record); the Objective-C block below
+    // runs in an @autoreleasepool and converts the C string to a real NSString before NSURL sees it -
+    // +[NSURL fileURLWithPath:] / newBinaryArchiveWithDescriptor: take object pointers, not const char*
+    // (the same type confusion that crashed MtlArchiveSerialize on the device).
+    const std::string path = getcwd(cwd, sizeof(cwd)) ? std::string(cwd) + "/shadercache/bo3_a20.metallib" : std::string("shadercache/bo3_a20.metallib");
+    s_mtlArchivePath = path;
     mkdir("shadercache", 0755);
     struct stat st;
-    id url = nil;
-    if (stat(s_mtlArchivePath.c_str(), &st) == 0)
-        url = ((id(*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), s_mtlArchivePath.c_str());
-    id desc = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)((id)descCls, sel_registerName("alloc")), sel_registerName("init"));
-    if (url) ((void(*)(id, SEL, id))objc_msgSend)(desc, sel_registerName("setUrl:"), url);
-    void* err = nil;
-    s_mtlArchive = ((void*(*)(id, SEL, id, void**))objc_msgSend)((id)dev, sel_registerName("newBinaryArchiveWithDescriptor:error:"), desc, &err);
-    if (s_mtlArchive) Log("vk: MTLBinaryArchive %s (%s)", url ? "opened" : "created", s_mtlArchivePath.c_str());
+    bool opened = false;
+    { Bo3AutoreleasePool bo3_pool;
+        id url = nil;
+        if (stat(path.c_str(), &st) == 0)
+        {
+            id nsstr = ((id(*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), path.c_str());
+            if (nsstr) url = ((id(*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSURL"), sel_registerName("fileURLWithPath:"), nsstr);
+            opened = (url != nil);
+        }
+        id desc = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)((id)descCls, sel_registerName("alloc")), sel_registerName("init"));
+        if (desc && url) ((void(*)(id, SEL, id))objc_msgSend)(desc, sel_registerName("setUrl:"), url);
+        id err = nil;   // (initialized NSError* - never a raw / uninitialized pointer)
+        s_mtlArchive = ((void*(*)(id, SEL, id, void**))objc_msgSend)((id)dev, sel_registerName("newBinaryArchiveWithDescriptor:error:"), desc, (void**)&err);
+    }
+    if (s_mtlArchive) Log("vk: MTLBinaryArchive %s (%s)", opened ? "opened" : "created", s_mtlArchivePath.c_str());
     else LogWarn("vk: MTLBinaryArchive unavailable");
 }
 #endif
@@ -1103,20 +1143,32 @@ static uint32_t CountDevices()
     return count;
 }
 
+#ifdef __APPLE__
+// clean120-v3: set MVK_CONFIG_LOG_LEVEL=1 (errors only) from a pre-main constructor - the earliest point
+// inside this translation unit, before any MoltenVK static/library initialization and before any
+// vkEnumerateInstanceExtensionProperties / vkCreateInstance call. clean120-v2 set the variable inside
+// VkInit with overwrite=0 and the device log still showed one [mvk-warn] VK_ERROR_FEATURE_NOT_PRESENT:
+// MoltenVK may read its log level before VkInit runs (or a verbose level was already present), so the
+// level is now forced before main() and re-asserted with overwrite=1 inside VkInit below.
+__attribute__((constructor(101))) static void Bo3MvkLogLevelEarly()
+{
+    setenv("MVK_CONFIG_LOG_LEVEL", "1", 1);
+}
+#endif
+
 void VkInit()
 {
     if (g_vk.device) return;
 #ifdef __APPLE__
-    // clean120-v1 (change 5): MoltenVK log level - errors only. native720p-v1's pipeline prewarm printed
-    // thousands of "[mvk-warn] VK_ERROR_FEATURE_NOT_PRESENT: Metal does not support disabling primitive
-    // restart" warnings while creating pipelines. MoltenVK reads MVK_CONFIG_LOG_LEVEL from the environment
-    // when the instance is created, so default it to 1 here - before any vkCreateInstance - and never
-    // override a level bo3env.txt / the player already set (setenv overwrite flag 0).
-    if (!getenv("MVK_CONFIG_LOG_LEVEL"))
-    {
-        setenv("MVK_CONFIG_LOG_LEVEL", "1", 0);
-        Log("vk: MVK_CONFIG_LOG_LEVEL=1 - MoltenVK errors only (primitive-restart warning spam silenced)");
-    }
+    // clean120-v1 (change 5) + clean120-v3: MoltenVK log level - errors only. native720p-v1's pipeline
+    // prewarm printed thousands of "[mvk-warn] VK_ERROR_FEATURE_NOT_PRESENT: Metal does not support
+    // disabling primitive restart" warnings while creating pipelines. MoltenVK reads MVK_CONFIG_LOG_LEVEL
+    // from the environment when the instance is created; Bo3MvkLogLevelEarly (the pre-main constructor
+    // above) has already forced it. Re-assert here with overwrite=1 (clean120-v3: a verbose level carried
+    // in bo3env.txt or the launch environment must not win - the device log still showed one mvk-warn
+    // under clean120-v2's preserve-existing setenv).
+    setenv("MVK_CONFIG_LOG_LEVEL", "1", 1);
+    Log("vk: MVK_CONFIG_LOG_LEVEL=1 - MoltenVK errors only (primitive-restart warning spam silenced)");
     SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, MoltenVkPath().c_str());   // (before SDL's first Vulkan call)
 #endif
     uint32_t n = 0;
