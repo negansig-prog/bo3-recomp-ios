@@ -1107,6 +1107,16 @@ void VkInit()
 {
     if (g_vk.device) return;
 #ifdef __APPLE__
+    // clean120-v1 (change 5): MoltenVK log level - errors only. native720p-v1's pipeline prewarm printed
+    // thousands of "[mvk-warn] VK_ERROR_FEATURE_NOT_PRESENT: Metal does not support disabling primitive
+    // restart" warnings while creating pipelines. MoltenVK reads MVK_CONFIG_LOG_LEVEL from the environment
+    // when the instance is created, so default it to 1 here - before any vkCreateInstance - and never
+    // override a level bo3env.txt / the player already set (setenv overwrite flag 0).
+    if (!getenv("MVK_CONFIG_LOG_LEVEL"))
+    {
+        setenv("MVK_CONFIG_LOG_LEVEL", "1", 0);
+        Log("vk: MVK_CONFIG_LOG_LEVEL=1 - MoltenVK errors only (primitive-restart warning spam silenced)");
+    }
     SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, MoltenVkPath().c_str());   // (before SDL's first Vulkan call)
 #endif
     uint32_t n = 0;

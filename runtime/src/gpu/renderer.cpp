@@ -2359,6 +2359,43 @@ static bool ParseShaderCacheBlob(const uint8_t* p, size_t n, TranslatedShader& t
     return ok;
 }
 
+// clean120-v1 (change 4a): SpvCacheStore - the single funnel that mirrors a translated shader into the
+// persistent spv_cache.bin memory map (s_spvMem). Every r.shaders creation/insertion path routes through it:
+// freshly translated shaders arrive via ShaderCacheStore below, and shaders whose SPIR-V only lives in a
+// shadercache/ file are mirrored here by ShaderCacheLoad (the old inline mirror in ShaderCacheStore covered
+// only the fresh-translation path - which is why native720p-v1's spv_cache.bin held 687 of the 1,078+ shaders
+// and prewarm skipped 1,290 pipelines with "shader not in the cache"). SpvSeedShaders then seeds every one of
+// them on the next boot, so no pipeline is ever skipped for a missing SPIR-V blob.
+// (s_spvLock guards s_spvMem; a byte-identical re-store does not re-dirty the debounced flush, so the
+// per-draw EnsureShader lookups cannot turn into an I/O storm.)
+static void SpvCacheStore(uint64_t h, const TranslatedShader& t)
+{
+    ShaderCacheHeader hd{};
+    hd.magic = 0x42335348; hd.pixel = t.pixel; hd.texturesUsed = t.texturesUsed;
+    memcpy(hd.dim, t.textureDim, 32); memcpy(hd.mag, t.texMag, 32); memcpy(hd.min, t.texMin, 32);
+    hd.colorExports = t.colorExports; hd.writesDepth = t.writesDepth; hd.kills = t.kills; hd.memexports = t.memexports;
+    memcpy(hd.memexportConsts, t.memexportConsts, 4); hd.memexportConstCount = t.memexportConstCount;
+    hd.constChunks = t.constChunks; hd.fetchVec4 = t.fetchVec4;
+    hd.spirvWords = uint32_t(t.spirv.size());
+    hd.rectWords = uint32_t(t.spirvRect.size());
+    memcpy(hd.vfFlags, t.vfFlags, sizeof(hd.vfFlags)); memcpy(hd.vfStride, t.vfStride, sizeof(hd.vfStride));
+    memcpy(hd.vfMinOff, t.vfMinOff, sizeof(hd.vfMinOff)); memcpy(hd.vfMaxEnd, t.vfMaxEnd, sizeof(hd.vfMaxEnd));
+    hd.quadWords = uint32_t(t.spirvQuad.size());
+    hd.mxWords = uint32_t(t.spirvMx.size());
+    std::vector<uint8_t> blob;
+    blob.resize(sizeof(hd) + (t.spirv.size() + t.spirvRect.size() + t.spirvQuad.size() + t.spirvMx.size()) * 4);
+    uint8_t* w = blob.data();
+    memcpy(w, &hd, sizeof(hd));
+    w += sizeof(hd);
+    auto cp = [&](const std::vector<uint32_t>& v) { if (!v.empty()) { memcpy(w, v.data(), v.size() * 4); w += v.size() * 4; } };
+    cp(t.spirv); cp(t.spirvRect); cp(t.spirvQuad); cp(t.spirvMx);
+    std::lock_guard<std::mutex> lock(s_spvLock);
+    auto ex = s_spvMem.find(h);
+    if (ex != s_spvMem.end() && ex->second == blob) return;   // (already stored, byte-identical: no flush re-dirtied)
+    s_spvMem[h] = std::move(blob);
+    s_spvDirty = true;   // (overhaul4 debounce: SpvCacheFlushAsync persists on the 30 s PipelineWorker timer, the late-pipeline save, preload completion, or app suspend)
+}
+
 bool ShaderCacheLoad(uint64_t h, TranslatedShader& t)
 {
     {
@@ -2372,7 +2409,13 @@ bool ShaderCacheLoad(uint64_t h, TranslatedShader& t)
             std::vector<uint8_t> buf(size_t(len), 0);
             size_t rd = fread(buf.data(), 1, size_t(len), f);
             fclose(f);
-            return rd > 0 && ParseShaderCacheBlob(buf.data(), rd, t);
+            if (!rd || !ParseShaderCacheBlob(buf.data(), rd, t)) return false;
+            // clean120-v1 (change 4a): this shader's SPIR-V was found only in its shadercache/ file (an
+            // earlier session translated it; spv_cache.bin never mirrored it). Store it through the same
+            // funnel so every insertion path persists to spv_cache.bin and a cold start / shadercache wipe
+            // still seeds it - the 687-vs-1,078 gap in native720p-v1 came from exactly these entries.
+            SpvCacheStore(h, t);
+            return true;
         }
     }
     // overhaul: persistent spv_cache.bin fallback (survives shadercache/ resets)
@@ -2408,20 +2451,9 @@ void ShaderCacheStore(uint64_t h, const TranslatedShader& t)
               fwrite(t.spirvMx.data(), 4, t.spirvMx.size(), f) == t.spirvMx.size();
     fclose(f);
     if (ok) std::rename(tmp.c_str(), path.c_str()); else std::remove(tmp.c_str());
-    // overhaul: mirror it into the persistent spv_cache.bin so translation survives shadercache/ wipes
-    if (ok)
-    {
-        std::vector<uint8_t> blob;
-        blob.resize(sizeof(hd) + (t.spirv.size() + t.spirvRect.size() + t.spirvQuad.size() + t.spirvMx.size()) * 4);
-        uint8_t* w = blob.data();
-        memcpy(w, &hd, sizeof(hd));
-        w += sizeof(hd);
-        auto cp = [&](const std::vector<uint32_t>& v) { if (!v.empty()) { memcpy(w, v.data(), v.size() * 4); w += v.size() * 4; } };
-        cp(t.spirv); cp(t.spirvRect); cp(t.spirvQuad); cp(t.spirvMx);
-        std::lock_guard<std::mutex> lock(s_spvLock);
-        s_spvMem[h] = std::move(blob);
-        s_spvDirty = true;   // overhaul4: debounce - SpvCacheFlushAsync persists on the 30 s PipelineWorker timer, preload completion, or app suspend
-    }
+    // clean120-v1 (change 4a): mirror it into the persistent spv_cache.bin through SpvCacheStore - the one
+    // funnel every r.shaders insertion path now uses, so spv_cache.bin holds all 1,078+ shaders
+    if (ok) SpvCacheStore(h, t);
 }
 
 // Translate + compile + module (any thread).
