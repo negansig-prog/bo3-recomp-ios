@@ -35,19 +35,16 @@ std::string ConfigValue(const char* key);   // xam.cpp
 #include <vector>
 
 #ifdef __APPLE__
-// native720p-v1 (Pillar 4.2): ProMotion 120 Hz promotion + CAMetalLayer tuning via the Objective-C runtime.
+// native720p-v1 (Pillar 4.2) + clean120-v1 (change 2): CAMetalLayer tuning via the Objective-C runtime.
 // ios_support.mm's IosEnableHighRefreshRate() logged "no Metal layer found - the refresh rate was left
 // alone" (its connectedScenes walk runs before SDL's view is reachable from there). HostInputUpdate() runs
 // on the main thread every frame, so this retries from there (max 30 tries, 1 s apart) until the layer shows
-// up, then: maximumDrawableCount = 3, presentsWithTransaction = NO, and a CADisplayLink with
-// preferredFrameRateRange {120,120,120} so a ProMotion display scans out at 120 Hz. Every selector is
-// feature-detected; a failure logs once and never breaks the game.
+// up, then: maximumDrawableCount = 3, presentsWithTransaction = NO. Every selector is feature-detected; a
+// failure logs once and never breaks the game. (clean120-v1: the 120 Hz CADisplayLink native720p-v1 added
+// here is REMOVED - its no-op tick on NSRunLoopCommonModes competed with Vulkan / MoltenVK swapchain
+// presentation on the UI thread and janked frame pacing; the layer keeps its drawable / transaction tuning.)
 #include <objc/runtime.h>
 #include <objc/message.h>
-#include <dlfcn.h>
-
-static void Bo3HzTick(id, SEL, id) {}   // (the CADisplayLink target's no-op; "v@:@")
-struct Bo3FrameRateRange { float minimum, maximum, preferred; };
 
 static id Bo3FindMetalLayerDeep(id view, int depth)
 {
@@ -71,7 +68,7 @@ static id Bo3MetalLayerFrom(id collection)   // (a window / scene set -> first C
     return nil;
 }
 
-// true once the layer is tuned + the display link attached (or nothing more to try)
+// true once the layer is tuned (or nothing more to try)
 static bool IosPromoteMetalLayer(int tryNo)
 {
     id app = ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
@@ -83,33 +80,11 @@ static bool IosPromoteMetalLayer(int tryNo)
         ((void(*)(id, SEL, long))objc_msgSend)(layer, sel_registerName("setMaximumDrawableCount:"), 3);
     if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), sel_registerName("setPresentsWithTransaction:")))
         ((void(*)(id, SEL, char))objc_msgSend)(layer, sel_registerName("setPresentsWithTransaction:"), 0);
-    Class dlCls = objc_getClass("CADisplayLink");
-    Class base = objc_getClass("NSObject");
-    if (!dlCls || !base) return true;   // (layer tuned; no QuartzCore display link available)
-    static Class targetCls = nil;
-    if (!targetCls)
-    {
-        targetCls = objc_allocateClassPair(base, "Bo3HzTarget", 0);
-        class_addMethod(targetCls, sel_registerName("tick:"), (IMP)Bo3HzTick, "v@:@");
-        objc_registerClassPair(targetCls);
-    }
-    id target = ((id(*)(id, SEL))objc_msgSend)(((id(*)(id, SEL))objc_msgSend)((id)targetCls, sel_registerName("alloc")), sel_registerName("init"));
-    id dl = ((id(*)(id, SEL, id, SEL))objc_msgSend)((id)dlCls, sel_registerName("displayLinkWithTarget:selector:"), target, sel_registerName("tick:"));
-    if (!dl) return true;
-    Bo3FrameRateRange range{ 120.f, 120.f, 120.f };
-    if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFrameRateRange:")))
-        ((void(*)(id, SEL, Bo3FrameRateRange))objc_msgSend)(dl, sel_registerName("setPreferredFrameRateRange:"), range);
-    else if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(dl, sel_registerName("respondsToSelector:"), sel_registerName("setPreferredFramesPerSecond:")))
-        ((void(*)(id, SEL, int))objc_msgSend)(dl, sel_registerName("setPreferredFramesPerSecond:"), 120);
-    ((void(*)(id, SEL, char))objc_msgSend)(dl, sel_registerName("setPaused:"), 0);
-    id rl = ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("NSRunLoop"), sel_registerName("mainRunLoop"));
-    void* fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW);
-    id modes = fnd ? *(id*)dlsym(fnd, "NSRunLoopCommonModes") : nil;
-    if (rl && modes) ((void(*)(id, SEL, id, id))objc_msgSend)(dl, sel_registerName("addToRunLoop:forMode:"), rl, modes);
-    ((id(*)(id, SEL))objc_msgSend)(dl, sel_registerName("retain"));   // (keep it alive past this frame's autorelease pool)
-    static id s_keep[2] = { nil, nil };
-    s_keep[0] = dl; s_keep[1] = target;
-    Log("native720p-v1: CAMetalLayer found (try %d) - maximumDrawableCount 3, presentsWithTransaction NO, display link 120 Hz", tryNo);
+    // clean120-v1 (change 2): the CADisplayLink block (Bo3HzTarget / tick: no-op / preferredFrameRateRange
+    // {120,120,120} / addToRunLoop:NSRunLoopCommonModes) is REMOVED - the empty 120 Hz timer ran on the UI
+    // thread and competed with Vulkan / MoltenVK swapchain presentation, producing uneven frame pacing.
+    // The CAMetalLayer keeps its tuning above: maximumDrawableCount 3 + presentsWithTransaction NO.
+    Log("clean120-v1: CAMetalLayer found (try %d) - maximumDrawableCount 3, presentsWithTransaction NO", tryNo);
     return true;
 }
 #endif
@@ -710,9 +685,10 @@ void DvarSet(double t)
         parsed = true;
         if (!e)
         {
-            // native720p-v1: the base r_lodScaleRigid entry rides the LOCKED value (16) from the start; the
-            // unconditional apply loop below keeps all four r_lod* dvars at scale 16 / bias 8 every 1.0 s.
-            items.push_back({ 0xCA687E5Cu, 0, 16.0f, true });
+            // clean120-v1 (change 1): the base r_lodScaleRigid entry rides the LOCKED value (4) from the start;
+            // the unconditional apply loop below keeps all four r_lod* dvars at scale 4 / bias 2 every 1.0 s -
+            // balanced, high-quality LODs (native720p-v1's 16 / 8 made weapons / walls / zombies mushy at 720p).
+            items.push_back({ 0xCA687E5Cu, 0, 4.0f, true });
             e = "";
             if (VideoOptionsCool())
             {
@@ -724,19 +700,20 @@ void DvarSet(double t)
                 // Values are kept at +8 / +0x18 every second, so they survive map loads. Int dvars get 0.0f = int 0.
                 // fps9 (telemetry): of all of these, only the four r_lod* entries exist in BO3's 942-dvar pool
                 // (sm_enable / fx_enable / ... are stripped or renamed in the retail XEX and log "NOT found"),
-                // so the confirmed LOD dvars get pushed harder: scale 8 -> 16, bias 4 -> 8. zm_zod still hits
-                // 4,000-6,843 draws / 0.7-1.55M vertices per frame; the lower the LOD, the fewer of those.
-                items.push_back({ 0xCA687E5Cu, 0, 16.0f });   // r_lodScaleRigid (verified): static models drop detail very soon
-                items.push_back({ 0x7C6FEEA1u, 0, 8.0f });   // r_lodBiasRigid (verified)
-                items.push_back({ 0xFA9C54E1u, 0, 16.0f });   // r_lodScaleSkinned
-                items.push_back({ 0xA9507E8Cu, 0, 8.0f });   // r_lodBiasSkinned
+                // so the confirmed LOD dvars get pushed harder: scale 8 -> 16, bias 4 -> 8. clean120-v1
+                // (change 1) rebalances to scale 4 / bias 2 - the fps9 push made weapons / walls / zombies
+                // mushy at sharp 720p; 4 / 2 keeps them detailed while still cutting the draw count.
+                items.push_back({ 0xCA687E5Cu, 0, 4.0f });   // r_lodScaleRigid (verified): balanced detail at 720p
+                items.push_back({ 0x7C6FEEA1u, 0, 2.0f });   // r_lodBiasRigid (verified)
+                items.push_back({ 0xFA9C54E1u, 0, 4.0f });   // r_lodScaleSkinned
+                items.push_back({ 0xA9507E8Cu, 0, 2.0f });   // r_lodBiasSkinned
                 // (the same four the unconditional native720p-v1 lock below enforces every 1.0 s)
                 items.push_back({ 0xFC5F173Du, 0, 4096.0f });   // r_portalMinClipArea: small portals stop rendering
                 items.push_back({ 0x43AE6A0Du, 0, 0.0f });   // fx_enable: effects off
                 items.push_back({ 0xEAB888DAu, 0, 0.0f });   // r_drawDecals
                 items.push_back({ 0x97ECAB69u, 0, 0.0f });   // r_drawWater
                 items.push_back({ 0x2E540D5Du, 0, 0.0f });   // r_specular
-                items.push_back({ 0xC54A8B7Fu, 0, 0.0f });   // r_normalMap
+                items.push_back({ 0xC54A8B7Fu, 0, 1.0f });   // clean120-v1 (change 1): normal maps ON (0 made every surface look flat / plastic)
                 items.push_back({ 0x969D0153u, 0, 0.0f });   // cg_brass: no shell casings
                 items.push_back({ 0x7D9F0BDCu, 0, 0.0f });   // r_aaAlpha
                 items.push_back({ 0x22116973u, 0, 0.0f });   // sm_enable: the engine's own shadow pass off
@@ -765,9 +742,10 @@ void DvarSet(double t)
             {
                 // overhaul4: the Options panel toggle (HostInputSetLodScale) used to drop every dvar override -
                 // including the two verified LOD biases - so a map load reset r_lodBiasRigid / r_lodBiasSkinned
-                // and they never came back. Keep them at 8 (the fps9-verified values) on the apply cadence.
-                items.push_back({ 0x7C6FEEA1u, 0, 8.0f });   // r_lodBiasRigid (verified)
-                items.push_back({ 0xA9507E8Cu, 0, 8.0f });   // r_lodBiasSkinned (verified)
+                // and they never came back. clean120-v1 (change 1): keep them at 2 (the balanced value) on the
+                // apply cadence (native720p-v1's 8 went with the mushy 16 / 8 LOD push).
+                items.push_back({ 0x7C6FEEA1u, 0, 2.0f });   // r_lodBiasRigid (verified)
+                items.push_back({ 0xA9507E8Cu, 0, 2.0f });   // r_lodBiasSkinned (verified)
             }
         }
         for (const char* q = e; *q;)
@@ -829,9 +807,10 @@ void DvarSet(double t)
     for (auto& it : items)
     {
         if (!it.addr) continue;
-        // native720p-v1: the four r_lod* dvars are LOCKED at scale 16 / bias 8 every 1.0 s unconditionally during
-        // gameplay (g_lodLocked): the apply value no longer rides g_lodScale (the Options panel) for them, so a map
-        // load / round transition / options toggle can never drop them back to 0 (overhaul4's mid-game revert).
+        // native720p-v1 + clean120-v1 (change 1): the four r_lod* dvars are LOCKED at scale 4 / bias 2 every 1.0 s
+        // unconditionally during gameplay (g_lodLocked): the apply value no longer rides g_lodScale (the Options
+        // panel) for them, so a map load / round transition / options toggle can never drop them back to 0
+        // (overhaul4's mid-game revert). 4 / 2 = balanced high-quality detail at sharp 720p (16 / 8 was mushy).
         // The A/B experiment overrides still win (they explicitly test the game's own values).
         const bool lodLock = g_lodLocked && (it.hash == 0xCA687E5Cu || it.hash == 0x7C6FEEA1u || it.hash == 0xFA9C54E1u || it.hash == 0xA9507E8Cu);
         float want = (ab && !g_ab) || (abSecs > 0 && !stateB) ? ReadF(it.addr + 0x28) : it.lod && !lodLock ? g_lodScale.load() : it.value;
@@ -1061,6 +1040,7 @@ void HostInputNeutral() { InputSetPad(HostPadState{}); }
 
 // overhaul4: shader-cache persistence hooks (defined in renderer.cpp / vk.cpp; declared here to avoid header edits)
 void SpvCacheFlushPersist();   // overhaul4: global trampoline in renderer.cpp (the real flush lives in an anonymous namespace)
+void ShaderCacheSavePersist();   // clean120-v1 (change 4): full trio - pipelines.bin + spv_cache + manifests - same trampoline pattern
 void VkSavePipelineCache();
 
 void HostInputEvent(const SDL_Event& e)
@@ -1075,10 +1055,10 @@ void HostInputEvent(const SDL_Event& e)
         if (e.motion.which != SDL_TOUCH_MOUSEID && (e.motion.xrel != 0 || e.motion.yrel != 0)) s_eventActivity = true;
         break;
     case SDL_EVENT_WILL_ENTER_BACKGROUND: case SDL_EVENT_DID_ENTER_BACKGROUND: case SDL_EVENT_TERMINATING:
-        // overhaul4: iOS gives ~5 s after WILL_ENTER_BACKGROUND before SIGKILL - persist both shader caches now
-        // (main.cpp saves the pipeline cache here too; the atomic guard in vk.cpp makes the double call safe)
-        SpvCacheFlushPersist();
-        VkSavePipelineCache();
+        // clean120-v1 (change 4): iOS gives ~5 s after WILL_ENTER_BACKGROUND before SIGKILL - persist the
+        // pipeline cache blob, spv_cache.bin AND the manifests now (main.cpp saves the pipeline cache here too;
+        // vk.cpp's coalescing writer makes the double call safe)
+        ShaderCacheSavePersist();
         break;
     default: break;
     }
@@ -1152,7 +1132,8 @@ void HostInputUpdate()
         Log("native720p-v1: render scale locked to x1.0 (full sharp 720p)");
     }
 #ifdef __APPLE__
-    // native720p-v1 (Pillar 4.2): ProMotion 120 Hz promotion (IosPromoteMetalLayer above) - retry until the
+    // native720p-v1 (Pillar 4.2) + clean120-v1 (change 2): CAMetalLayer tuning (IosPromoteMetalLayer above:
+    // maximumDrawableCount 3 + presentsWithTransaction NO; the 120 Hz CADisplayLink is gone) - retry until the
     // CAMetalLayer shows up (max 30 tries, 1 s apart); this runs on the main thread, where UIKit wants to be.
     {
         static std::chrono::steady_clock::time_point s_hzNext;

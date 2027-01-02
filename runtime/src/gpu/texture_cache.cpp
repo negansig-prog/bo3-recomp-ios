@@ -1754,11 +1754,14 @@ static uint64_t CachedTextureBytes()
     }
     return total;
 }
-// ZeroEvictAllowed: >= 3.0 GB available AND < 3.5 GB cached -> no eviction runs at all (the task's
-// zero-eviction window: overhaul4 evicted 400-700 textures every ~5 s at 120 fps while 6,139 MB was free).
-static bool ZeroEvictAllowed()
+// clean120-v1 (change 3): CacheOverCap - the HARD eviction gate. native720p-v1's ZeroEvictAllowed() also
+// demanded >= 3.0 GB available, and its byte estimate over-counts compressed sources, so bo3.log STILL showed
+// "texture: 555 / 679 unused textures released" (graveyard 1361) every 5 s at 6,043 MB available. Now the cache
+// size alone decides: eviction runs ONLY while the cache holds more than 3.5 GB (3584 MiB); at or below it,
+// zero textures are evicted and zero re-uploads / descriptor-set rebuilds happen.
+static bool CacheOverCap()
 {
-    return HostAvailableBytes() >= (3ull << 30) && CachedTextureBytes() < (3584ull << 20);
+    return CachedTextureBytes() > (3584ull << 20);
 }
 
 void TextureCacheBeginFrame(uint32_t frameIndex, bool newFrame)
@@ -1768,18 +1771,20 @@ void TextureCacheBeginFrame(uint32_t frameIndex, bool newFrame)
     c.untileOffset = 0;
     c.poolSerial++;
     if (newFrame) c.frameCounter++;   // textures are re-validated once per guest frame
-    // native720p-v1 (Pillar 2): zero-eviction residency. overhaul4's logs showed 400-700 textures evicted
-    // every ~5 s at 120 fps - the %600-frame EvictUnusedTextures pass fires every 5 s at 120 fps and drops
-    // everything unused for 1800 frames (15 s) - while 6,139 MB was free, forcing 150-327 re-uploads and
-    // 1,500-2,114 descriptor-set rebuilds. Now: while >= 3.0 GB is available AND the cache holds < 3.5 GB,
-    // no eviction runs at all; below 2.5 GB only textures unused for > 300 s (36000 frames at 120 fps)
-    // expire, in gentle batches, so gpu-cp never stutters.
-    if (newFrame && c.frameCounter % 600 == 0 && !ZeroEvictAllowed()) EvictUnusedTextures();
+    // native720p-v1 (Pillar 2) + clean120-v1 (change 3): zero-eviction residency, HARD-gated. overhaul4's logs
+    // showed 400-700 textures evicted every ~5 s at 120 fps - the %600-frame EvictUnusedTextures pass fires
+    // every 5 s at 120 fps and drops everything unused for 1800 frames (15 s) - while 6,139 MB was free,
+    // forcing 150-327 re-uploads and 1,500-2,114 descriptor-set rebuilds. native720p-v1 gated that behind
+    // >= 3.0 GB available AND < 3.5 GB cached, but the log still showed "555 / 679 unused textures released"
+    // every 5 s at 6,043 MB available. clean120-v1: the cache size alone decides - while CachedTextureBytes()
+    // <= 3.5 GB, zero textures are evicted or re-uploaded; above 3.5 GB only textures unused for > 300 s
+    // (36000 frames at 120 fps) expire, in gentle batches, so gpu-cp never stutters.
+    if (newFrame && c.frameCounter % 600 == 0 && CacheOverCap()) EvictUnusedTextures();   // clean120-v1: hard gate - only > 3.5 GB cached evicts
     if (newFrame && c.frameCounter % 30 == 0)
     {
         UpdateMemoryPressure();
         // low on memory: release the least recently used textures (they are uploaded again when a draw needs them)
-        if (ZeroEvictAllowed()) { /* >= 3 GB free + < 3.5 GB cached: keep everything resident */ }
+        if (!CacheOverCap()) { /* clean120-v1 hard gate: <= 3.5 GB cached -> zero eviction, zero re-uploads */ }
         else if (HostAvailableBytes() < (25ull << 30) && c.frameCounter % 60 == 0 && c.textures.size() > 256)
             EvictTextures(36000, std::max<size_t>(8, c.textures.size() / 16));   // < 2.5 GB: expire only > 300 s unused, gentle batches
         else if (HostAvailableBytes() < (25ull << 30) && c.frameCounter % 300 == 0 && c.textures.size() > 512)

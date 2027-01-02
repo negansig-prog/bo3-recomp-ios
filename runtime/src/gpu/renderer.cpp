@@ -864,6 +864,14 @@ static uint32_t s_spvSince = 0;
 static std::string s_spvId;
 static std::atomic<bool> s_spvDirty{ false };   // overhaul4: SpvCacheStore only marks dirty; SpvCacheFlushAsync persists
 void SpvCacheFlushAsync();   // overhaul4: non-static so host_input.cpp can flush on app suspend
+// clean120-v1 (change 4): late-pipeline persistence plumbing. A pipeline that finishes compiling after the
+// load-screen prewarm (s_prewarmActive false) is "late": PipelineWorker marks s_lateCacheDirty and stamps
+// s_lastLateUs; LateCacheSaveThread (defined below, next to SpvCacheFlushAsync) saves all three caches 3 s
+// after the last one lands, and host_input.cpp triggers the same trio on app background / suspend.
+static std::atomic<bool> s_lateCacheDirty{ false };
+static std::atomic<int64_t> s_lastLateUs{ 0 };
+static void LateCacheSaveThread();
+static void ShaderManifestSave();
 static void SpvCacheFlushLocked();
 static void SpvCacheLoad();
 static bool ParseShaderCacheBlob(const uint8_t* p, size_t n, TranslatedShader& t);
@@ -912,6 +920,14 @@ void PipelineWorker(bool extra = false)
         ApplyBuildPriority();
         job();
         s_pipeJobsPending--;
+        // clean120-v1 (change 4): a pipeline that finished after the load-screen prewarm is a late pipeline -
+        // mark the caches dirty + stamp the clock; LateCacheSaveThread persists everything 3 s after the last
+        // one lands (the 30 s timer below stays as the Android / non-Apple backstop).
+        if (!s_prewarmActive.load())
+        {
+            s_lateCacheDirty.store(true);
+            s_lastLateUs.store(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
         // persist new pipelines every few seconds (the app may be killed at any time on Android)
         static std::atomic<int64_t> lastSave{ 0 };
         static std::mutex saveLock;
@@ -2251,6 +2267,7 @@ void RendererInit()
     CreateResolvePipeline();
     std::thread(CompletionThread).detach();
     std::thread(SubmitThread).detach();
+    std::thread(LateCacheSaveThread).detach();   // clean120-v1 (change 4): debounced late-pipeline persistence
     ShaderCacheInit();
     if (const char* e = getenv("BO3_RENDER_SCALE")) g_scale = float(std::lround(std::clamp(float(atof(e)), 0.25f, 4.0f) * 60)) / 60.0f;
     Log("renderer: internal scale x%g", g_scale);
@@ -2490,6 +2507,42 @@ void SpvCacheFlushAsync()
 {
     if (!s_spvDirty.exchange(false)) return;
     std::thread([]() { std::lock_guard<std::mutex> lock(s_spvLock); SpvCacheFlushLocked(); }).detach();
+}
+
+// clean120-v1 (change 4): persist the manifests NOW - fflush pushes any buffered PipelineDesc records out,
+// fsync pushes the OS pages to flash so a SIGKILL at backgrounding cannot lose the last appends. stdio locks
+// each FILE, so this is safe from the save thread / the SDL event thread while a builder appends.
+static void ShaderManifestSave()
+{
+    for (FILE* f : { s_mfGlobal, s_mfMap })
+        if (f) { fflush(f); int fd = fileno(f); if (fd >= 0) fsync(fd); }
+}
+
+// clean120-v1 (change 4): debounced late-pipeline persistence. PipelineWorker marks s_lateCacheDirty whenever
+// a pipeline finishes compiling after the load-screen prewarm (!s_prewarmActive) and stamps s_lastLateUs. This
+// thread polls twice a second on a QOS_CLASS_UTILITY context; once 3 s have passed since the last late pipeline
+// (a burst of late compiles saves ONCE, after the last one), it persists all three caches: the VkPipelineCache
+// blob (vk.cpp's coalescing QOS_CLASS_UTILITY writer), spv_cache.bin (SpvCacheFlushAsync) and the manifests.
+// App background / suspend triggers the same trio immediately (host_input.cpp -> ShaderCacheSavePersist), so
+// the 2,211+ pipelines of a full session are on disk for boot #2.
+static void LateCacheSaveThread()
+{
+    pthread_setname_np(pthread_self(), "late-cache-save");
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (!s_lateCacheDirty.load()) continue;
+        int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (nowUs - s_lastLateUs.load() < 3000000) continue;   // (inside the 3 s debounce window: a newer late pipeline reset the clock)
+        if (!s_lateCacheDirty.exchange(false)) continue;
+        Log("renderer: clean120: %lld ms after the last late pipeline - persisting pipelines.bin + spv_cache + manifests", (long long)((nowUs - s_lastLateUs.load()) / 1000));
+        VkSavePipelineCache();
+        SpvCacheFlushAsync();
+        ShaderManifestSave();
+    }
 }
 
 static void SpvCacheLoad()
@@ -2868,6 +2921,17 @@ static void CommunityRelated(const PipelineDesc& d)
 void SpvCacheFlushPersist()
 {
     SpvCacheFlushAsync();   // resolves to the anonymous-namespace entity via the implicit using-directive
+}
+
+// clean120-v1 (change 4): global entry point for the full late-pipeline save trio - host_input.cpp calls this
+// on app background / suspend (SDL_EVENT_WILL_ENTER_BACKGROUND & friends) so the 2,211+ pipelines of a session
+// are persisted inside iOS's ~5 s SIGKILL window. (VkSavePipelineCache is vk.cpp's public writer-thread poster;
+// the other two resolve to anonymous-namespace entities via the implicit using-directive, as above.)
+void ShaderCacheSavePersist()
+{
+    VkSavePipelineCache();
+    SpvCacheFlushAsync();
+    ShaderManifestSave();
 }
 
 static std::atomic<bool> s_prewarmDone{ false };   // the general pre-build of the mode's pipelines has finished (or has nothing to do)
@@ -3460,12 +3524,13 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     // overhaul2: Cool Mode shadow-cascade cull moved ahead of ALL per-draw work. The fps9 cull below already dropped
     // these draws, but only after the render targets had been looked up / grown (GetRT), the pipeline resolved and the
     // full pass state evaluated - at 6,000+ draws/frame that front work was most of the 8-15 ms cp_record_ms even for
-    // the ~1,200 culled cascade draws. colorMask == 0 + depth enabled + surface pitch/rows <= 512 is exactly the
-    // 192x192 / 256x256 cascade set; the main scene (colour targets) and full-screen depth passes never match. Strictly
-    // narrower than the cull it precedes, so nothing the fps9 telemetry proved safe is lost.
+    // the ~1,200 culled cascade draws. colorMask == 0 + depth enabled + surface pitch/rows <= 256 is exactly the
+    // tiny non-main depth set clean120-v1 keeps skipped; the main scene (colour targets) and full-screen depth
+    // passes never match. (clean120-v1 change 1: the window narrows 512 -> 256 so the 512x512 spot-shadow cascades
+    // render again - balanced visual quality at sharp 720p; the bloom-chain skip below is gone entirely.)
     static const bool noCoolCullEarly = getenv("BO3_NO_COOLCULL_EARLY") != nullptr;   // overhaul4: hoisted out of the per-draw path (getenv ran 6,000+ times a frame)
     if (VideoOptionsCool() && colorMask == 0 && (depthCtl.z_enable || depthCtl.stencil_enable) &&
-        pitch <= 512u && needRows <= 512u && !noCoolCullEarly)
+        pitch <= 256u && needRows <= 256u && !noCoolCullEarly)
     {
         r.skip[12]++;
         return;
@@ -3477,11 +3542,8 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     pd.gs = gs;
     pd.topologyClass = topo;
     HostRT* colors[4] = {};
-    // fps9: are ALL bound colour targets small guest-format-7 render targets (the bloom
-    // downsample / blur chain in the telemetry: format == 7, <= 320 px wide)? The main scene
-    // and the final HDR->LDR tonemap never match (bigger pitch / other format), so they stay.
-    int rtBound = 0;
-    bool rtAll7Small = false;
+    // (clean120-v1 change 1: the fps9 rtAll7Small / rtBound bloom-chain tracking is gone with the skip below -
+    // the bloom downsample / blur passes run again so lighting / glow stay rich at sharp 720p.)
     if (mode == xenos::EdramMode::kColorDepth)
         for (uint32_t i = 0; i < 4; i++)
         {
@@ -3494,8 +3556,6 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
             pd.blend[i] = GpuReg(kBlendRegs[i]);
             pd.writeMask[i] = m;
             pd.colorCount = i + 1;
-            if (!rtBound++) rtAll7Small = true;
-            if (!(uint32_t(ci.color_format) == 7 && pitch <= 320u && needRows <= 320u)) rtAll7Small = false;
         }
     HostRT* depth = nullptr;
     if (depthCtl.z_enable || depthCtl.stencil_enable)
@@ -3546,21 +3606,14 @@ void RendererDraw(uint32_t initiator, uint32_t indexBase, uint32_t indexSize, bo
     }
     // fps9 (telemetry from fps8): in Cool Mode the shadow-cascade draws and the small bloom
     // post chain go entirely - zm_zod still hits 28-46 passes / 120-158 barriers per frame
-    // (gpu_exec 19-27 ms). Depth-only square targets <= 512x512 are the 192x192 / 256x256
-    // cascades; format-7 colour targets <= 320 px are the bloom downsample / blur passes.
-    // The main scene (depth-bound, full pitch) and the final HDR->LDR tonemap (full-res LDR
-    // target, format != 7) never match either test, so 3D visuals stay completely intact.
+    // (gpu_exec 19-27 ms). clean120-v1 (change 1): the bloom-chain skip is REMOVED (the format-7
+    // downsample / blur passes run again - lighting / glow stay rich); only tiny non-main depth /
+    // reflection passes <= 256x256 stay skipped. The main scene (depth-bound, full pitch) and the
+    // final HDR->LDR tonemap never match, so 3D visuals stay completely intact.
     if (VideoOptionsCool() && !pd.discard)
     {
-        if (!pd.colorCount && depth && depth->pitch <= 512u && depth->height <= 512u)
+        if (!pd.colorCount && depth && depth->pitch <= 256u && depth->height <= 256u)
         { r.skip[12]++; return; }
-        if (pd.colorCount && !depth && rtAll7Small && rtBound)
-        {
-            r.skip[12]++;
-            static int logged7 = 0;
-            if (logged7++ < 3) Log("renderer: fps9 cool mode: bloom post pass skipped (fmt7 RT %ux%u)", pitch, needRows);
-            return;
-        }
     }
     // Shadows "off" (option value 2): their draws are not issued - about 12 of the 40 passes of a frame and the vertices of every caster again
     static const bool envSkipShadow = getenv("BO3_SKIP_SHADOW_DRAWS") != nullptr;
